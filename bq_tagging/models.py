@@ -1,0 +1,118 @@
+"""Data models shared by the tree, tagger, and external adapters."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+@dataclass(frozen=True, slots=True)
+class Chunk:
+    chunk_id: str
+    text: str
+    doc_id: str | None = None
+    metadata: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class TargetKeyword:
+    seqno: int
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class BQDomain:
+    key: str
+    parent_key: str | None
+    name: str
+    keywords: tuple[TargetKeyword, ...] = ()
+    business_query: str = ""
+    description: str = ""
+    include_criteria: tuple[str, ...] = ()
+    exclude_criteria: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class BQNode:
+    key: str
+    parent_key: str | None
+    name: str
+    keywords: tuple[TargetKeyword, ...] = ()
+    business_query: str = ""
+    description: str = ""
+    include_criteria: tuple[str, ...] = ()
+    exclude_criteria: tuple[str, ...] = ()
+    children: list["BQNode"] = field(default_factory=list)
+    depth: int = 0
+    path: tuple[str, ...] = ()
+    lv1_key: str = ""
+    lv1_name: str = ""
+
+    @property
+    def is_leaf(self) -> bool:
+        return not self.children
+
+    @property
+    def path_text(self) -> str:
+        return " > ".join(self.path)
+
+
+class IntermediateChoice(BaseModel):
+    bqdomain_key: str
+    relevance_score: float = Field(ge=0.0, le=1.0)
+
+
+class IntermediateResponse(BaseModel):
+    results: list[IntermediateChoice] = Field(default_factory=list)
+
+
+class KeywordSelection(BaseModel):
+    seqno: int
+    name: str
+
+
+class LeafResponse(BaseModel):
+    relevance_score: float = Field(ge=0.0, le=1.0)
+    target_keywords: list[KeywordSelection] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class LLMEvaluation:
+    value: IntermediateResponse | LeafResponse
+    attempts: int = 1
+    latency_ms: float = 0.0
+
+
+class TaggingStatus(StrEnum):
+    TAGGED = "TAGGED"
+    UNTAGGED = "UNTAGGED"
+    FAILED = "FAILED"
+
+
+class BQTagDetail(BaseModel):
+    bqdomain_key: str
+    bqdomain_nm: str
+    leaf_entity_nm: str
+    relevance_score: float = Field(ge=0.0, le=1.0)
+    lv1_bqdomain_key: str
+    lv1_bqdomain_nm: str
+    target_keywords: list[KeywordSelection] = Field(default_factory=list)
+
+
+class TagResponse(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
+    chunk_id: str
+    tagging_status: TaggingStatus
+    bqdomain_keys: list[str] = Field(default_factory=list)
+    lv1_bqdomain_keys: list[str] = Field(default_factory=list)
+    target_keywords: list[str] = Field(default_factory=list)
+    bq_tag_details: list[BQTagDetail] = Field(default_factory=list)
+    llm_call_count: int = 0
+    tagged_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    error: str | None = None
+    llm_latency_ms: float = Field(default=0.0, exclude=True)
+    retry_count: int = Field(default=0, exclude=True)

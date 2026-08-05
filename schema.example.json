@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "milvus": {
+    "collection": "CHUNK_COLLECTION",
+    "fields": {
+      "chunk_id": "chunk_id",
+      "text": "content",
+      "document_id": "doc_id",
+      "metadata": {
+        "title": "title",
+        "source": "source",
+        "published_at": "published_at"
+      }
+    }
+  },
+  "oracle": {
+    "schema_name": null,
+    "tables": {
+      "bq_domain": "PRTL_BQDOMAIN",
+      "bq_keyword_map": "PRTL_BQDOMAIN_KEYWORD_MAPP",
+      "bq_keyword": "PRTL_BQDOMAIN_KEYWORD",
+      "tag_summary": "MIP_CHUNK_TAG_SUMMARY",
+      "bq_tag": "MIP_CHUNK_BQ_TAG",
+      "target_keyword": "MIP_CHUNK_TARGET_KEYWORD",
+      "batch_log": "MIP_BQ_TAGGING_LOG"
+    },
+    "columns": {
+      "bq_domain": {
+        "key": "BQDOMAIN_KEY",
+        "parent_key": "UPPER_BQDOMAIN_KEY",
+        "name": "BQDOMAIN_NM",
+        "active": "USE_YN",
+        "business_query": null,
+        "description": null,
+        "include_criteria": null,
+        "exclude_criteria": null
+      },
+      "keyword_map": {
+        "bq_key": "BQDOMAIN_KEY",
+        "keyword_seqno": "BQDOMAIN_KEYWORD_SEQNO"
+      },
+      "keyword": {
+        "seqno": "BQDOMAIN_KEYWORD_SEQNO",
+        "name": "BQDOMAIN_KEYWORD_NM",
+        "deleted": "DEL_YN"
+      },
+      "tag_summary": {
+        "chunk_id": "CHUNK_ID",
+        "status": "TAGGING_STATUS",
+        "llm_call_count": "LLM_CALL_COUNT",
+        "tagged_at": "TAGGED_AT",
+        "error": "ERROR_MESSAGE"
+      },
+      "bq_tag": {
+        "chunk_id": "CHUNK_ID",
+        "bq_key": "BQDOMAIN_KEY",
+        "bq_name": "BQDOMAIN_NM",
+        "leaf_name": "LEAF_ENTITY_NM",
+        "relevance_score": "RELEVANCE_SCORE",
+        "lv1_key": "LV1_BQDOMAIN_KEY",
+        "lv1_name": "LV1_BQDOMAIN_NM"
+      },
+      "target_keyword": {
+        "chunk_id": "CHUNK_ID",
+        "bq_key": "BQDOMAIN_KEY",
+        "seqno": "BQDOMAIN_KEYWORD_SEQNO",
+        "name": "BQDOMAIN_KEYWORD_NM"
+      },
+      "batch_log": {
+        "batch_id": "BATCH_ID",
+        "started_at": "STARTED_AT",
+        "finished_at": "FINISHED_AT",
+        "summary_json": "SUMMARY_JSON"
+      }
+    },
+    "values": {
+      "active": "Y",
+      "not_deleted": "N"
+    }
+  }
+}

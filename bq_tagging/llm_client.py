@@ -1,0 +1,173 @@
+"""Async OpenAI-compatible client with JSON validation and retry."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import re
+from time import perf_counter
+from typing import Any, Protocol, TypeVar
+
+from pydantic import BaseModel
+
+from .config import Settings
+from .models import (
+    BQNode,
+    IntermediateChoice,
+    IntermediateResponse,
+    LLMEvaluation,
+    LeafResponse,
+)
+from .prompts import SYSTEM_PROMPT, intermediate_prompt, leaf_prompt
+
+
+LOGGER = logging.getLogger(__name__)
+ModelT = TypeVar("ModelT", bound=BaseModel)
+CODE_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+class LLMCallError(RuntimeError):
+    def __init__(self, message: str, attempts: int):
+        super().__init__(message)
+        self.attempts = attempts
+
+
+class TaggingLLM(Protocol):
+    async def select_children(self, text: str, candidates: list[BQNode]) -> LLMEvaluation: ...
+
+    async def evaluate_leaf(self, text: str, node: BQNode) -> LLMEvaluation: ...
+
+
+def parse_json_model(content: str, model: type[ModelT]) -> ModelT:
+    match = CODE_FENCE.match(content)
+    if match:
+        content = match.group(1)
+    data = json.loads(content)
+    return model.model_validate(data)
+
+
+class OpenAICompatibleLLM:
+    def __init__(self, settings: Settings, client: Any | None = None):
+        self.settings = settings
+        self._semaphore = asyncio.Semaphore(settings.max_concurrent_llm_calls)
+        if client is None:
+            try:
+                from openai import AsyncOpenAI
+            except ImportError as exc:  # pragma: no cover - depends on runtime installation
+                raise RuntimeError("Install dependencies with: pip install -r requirements.txt") from exc
+            client = AsyncOpenAI(
+                base_url=settings.openai_base_url,
+                api_key=settings.openai_api_key,
+                timeout=settings.llm_timeout_sec,
+            )
+        self._client = client
+
+    async def select_children(self, text: str, candidates: list[BQNode]) -> LLMEvaluation:
+        evaluation = await self._request(
+            model=self.settings.llm_model_intermediate,
+            user_prompt=intermediate_prompt(_truncate(text, self.settings.max_chunk_input_tokens), candidates),
+            response_model=IntermediateResponse,
+            max_tokens=self.settings.llm_intermediate_max_tokens,
+        )
+        response = evaluation.value
+        assert isinstance(response, IntermediateResponse)
+        allowed = {node.key for node in candidates}
+        best: dict[str, IntermediateChoice] = {}
+        for result in response.results:
+            if result.bqdomain_key in allowed:
+                previous = best.get(result.bqdomain_key)
+                if previous is None or result.relevance_score > previous.relevance_score:
+                    best[result.bqdomain_key] = result
+        return LLMEvaluation(
+            value=IntermediateResponse(results=list(best.values())),
+            attempts=evaluation.attempts,
+            latency_ms=evaluation.latency_ms,
+        )
+
+    async def evaluate_leaf(self, text: str, node: BQNode) -> LLMEvaluation:
+        return await self._request(
+            model=self.settings.llm_model_leaf,
+            user_prompt=leaf_prompt(_truncate(text, self.settings.max_chunk_input_tokens), node),
+            response_model=LeafResponse,
+            max_tokens=self.settings.llm_leaf_max_tokens,
+        )
+
+    async def _request(
+        self,
+        *,
+        model: str,
+        user_prompt: str,
+        response_model: type[ModelT],
+        max_tokens: int,
+    ) -> LLMEvaluation:
+        last_error: Exception | None = None
+        attempts = self.settings.llm_max_retries + 1
+        total_latency_ms = 0.0
+        for attempt in range(1, attempts + 1):
+            started = perf_counter()
+            try:
+                kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": self.settings.llm_temperature,
+                    "max_tokens": max_tokens,
+                }
+                if self.settings.llm_json_mode:
+                    kwargs["response_format"] = {"type": "json_object"}
+                async with self._semaphore:
+                    result = await self._client.chat.completions.create(**kwargs)
+                elapsed_ms = (perf_counter() - started) * 1000
+                total_latency_ms += elapsed_ms
+                content = result.choices[0].message.content or ""
+                parsed = parse_json_model(content, response_model)
+                usage = getattr(result, "usage", None)
+                LOGGER.info(
+                    "LLM call completed",
+                    extra={
+                        "llm_model": model,
+                        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                        "completion_tokens": getattr(usage, "completion_tokens", None),
+                        "latency_ms": round(elapsed_ms, 2),
+                        "retry_count": attempt - 1,
+                    },
+                )
+                if self.settings.log_include_llm_response:
+                    LOGGER.debug("LLM response", extra={"llm_response": content})
+                return LLMEvaluation(parsed, attempts=attempt, latency_ms=total_latency_ms)
+            except Exception as exc:
+                # The broad API exception is deliberately caught here so retry policy covers
+                # transport errors from different OpenAI-compatible implementations.
+                elapsed_ms = (perf_counter() - started) * 1000
+                total_latency_ms += elapsed_ms
+                last_error = exc
+                LOGGER.warning(
+                    "LLM call failed",
+                    extra={
+                        "llm_model": model,
+                        "latency_ms": round(elapsed_ms, 2),
+                        "retry_count": attempt - 1,
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc),
+                    },
+                )
+                if attempt < attempts:
+                    delay = min(8.0, 0.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.1)
+                    await asyncio.sleep(delay)
+        raise LLMCallError(f"LLM failed after {attempts} attempts: {last_error}", attempts)
+
+    async def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if close is not None:
+            result = close()
+            if hasattr(result, "__await__"):
+                await result
+
+
+def _truncate(text: str, max_tokens: int) -> str:
+    # Conservative token-free approximation: four characters per token.
+    return text[: max_tokens * 4]
