@@ -112,6 +112,22 @@ copy .env.ollama.example .env
 python -m bq_tagging.llm_smoke_test --chunk-id CHUNK_001
 ```
 
+전체 가상 청크를 순차 실행하고 결과를 JSONL로 저장할 수 있습니다.
+
+```bash
+python -m bq_tagging.llm_smoke_test --all --output outputs/ollama_results.jsonl
+```
+
+`outputs/`는 Git에서 제외됩니다. JSONL은 한 줄에 청크 하나의 `TagResponse`를
+기록하므로 대량 결과도 한 번에 메모리에 다시 읽을 필요가 없습니다.
+
+VS Code에서는 `.vscode/launch.json`의 `Ollama - 전체 청크 로그`를 선택하고 F5를
+누르면 Integrated Terminal에서 원문 미리보기, DFS 후보/선택 점수, 최종 BQ/Keyword,
+처리시간이 한 줄씩 출력됩니다. 분류가 끝나면 최종 Top-N에 포함된 경로만
+`최종 선택 경로 | paths=ROOT > ... > LEAF` 형식으로 요약됩니다. 복수 경로는 `||`로
+구분되고 선택 결과가 없으면 `NONE`으로 표시됩니다. 긴 전체 JSON은 `--output` 사용 시
+콘솔에서 생략됩니다.
+
 현재 로컬 예시는 다음 값을 사용합니다.
 
 ```dotenv

@@ -129,7 +129,12 @@ class OpenAICompatibleLLM:
                 parsed = parse_json_model(content, response_model)
                 usage = getattr(result, "usage", None)
                 LOGGER.info(
-                    "LLM call completed",
+                    "LLM 호출 완료 | model=%s | attempt=%s | latency_ms=%.1f | tokens=%s+%s",
+                    model,
+                    attempt,
+                    elapsed_ms,
+                    getattr(usage, "prompt_tokens", None),
+                    getattr(usage, "completion_tokens", None),
                     extra={
                         "llm_model": model,
                         "prompt_tokens": getattr(usage, "prompt_tokens", None),
@@ -148,7 +153,10 @@ class OpenAICompatibleLLM:
                 total_latency_ms += elapsed_ms
                 last_error = exc
                 LOGGER.warning(
-                    "LLM call failed",
+                    "LLM 호출 실패 | model=%s | attempt=%s | error=%s",
+                    model,
+                    attempt,
+                    str(exc),
                     extra={
                         "llm_model": model,
                         "latency_ms": round(elapsed_ms, 2),

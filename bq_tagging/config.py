@@ -54,6 +54,7 @@ class Settings(BaseModel):
     log_max_bytes: int = Field(10_485_760, ge=1, alias="LOG_MAX_BYTES")
     log_backup_count: int = Field(10, ge=0, alias="LOG_BACKUP_COUNT")
     log_include_chunk_text: bool = Field(False, alias="LOG_INCLUDE_CHUNK_TEXT")
+    log_chunk_preview_chars: int = Field(100, ge=0, le=1000, alias="LOG_CHUNK_PREVIEW_CHARS")
     log_include_llm_response: bool = Field(False, alias="LOG_INCLUDE_LLM_RESPONSE")
 
     @field_validator("log_level")

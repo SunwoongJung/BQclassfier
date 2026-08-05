@@ -45,17 +45,39 @@ class DfsTagger:
     async def tag(self, chunk: Chunk) -> TagResponse:
         metrics = _CallMetrics()
         text = chunk.text.strip()
+        preview = " ".join(text.split())[: self.settings.log_chunk_preview_chars]
+        LOGGER.info(
+            "청크 판정 시작 | chunk=%s | text=%s",
+            chunk.chunk_id,
+            preview if self.settings.log_include_chunk_text else "[hidden]",
+            extra={"chunk_id": chunk.chunk_id},
+        )
         if len(text) < self.settings.min_chunk_text_length:
+            self._log_selected_paths(chunk.chunk_id, [])
             LOGGER.info(
-                "Chunk text is below minimum length",
+                "청크 판정 완료 | chunk=%s | status=UNTAGGED | reason=short_text",
+                chunk.chunk_id,
                 extra={"chunk_id": chunk.chunk_id, "tagging_status": "UNTAGGED"},
             )
             return self._response(chunk.chunk_id, [], metrics)
         try:
-            details = await self._dfs(text, list(self.tree.roots), metrics, parent_key=None)
+            details = await self._dfs(
+                text, list(self.tree.roots), metrics, parent_key=None, chunk_id=chunk.chunk_id
+            )
             details.sort(key=lambda item: item.relevance_score, reverse=True)
             details = details[: self.settings.max_bq_tags_per_chunk]
-            return self._response(chunk.chunk_id, details, metrics)
+            response = self._response(chunk.chunk_id, details, metrics)
+            self._log_selected_paths(chunk.chunk_id, response.bqdomain_keys)
+            LOGGER.info(
+                "청크 판정 완료 | chunk=%s | status=%s | bq=%s | keywords=%s | calls=%s",
+                chunk.chunk_id,
+                response.tagging_status,
+                response.bqdomain_keys,
+                response.target_keywords,
+                response.llm_call_count,
+                extra={"chunk_id": chunk.chunk_id, "tagging_status": response.tagging_status},
+            )
+            return response
         except LLMCallError as exc:
             metrics.add(exc.attempts)
             return self._failed(chunk.chunk_id, metrics, exc)
@@ -69,6 +91,7 @@ class DfsTagger:
         candidates: list[BQNode],
         metrics: _CallMetrics,
         parent_key: str | None,
+        chunk_id: str,
     ) -> list[BQTagDetail]:
         if not candidates:
             return []
@@ -90,8 +113,16 @@ class DfsTagger:
             if score >= self.settings.intermediate_threshold:
                 selected.append((by_key[key], score))
         LOGGER.info(
-            "BQ candidates evaluated",
+            "DFS 판정 | chunk=%s | depth=%s | parent=%s | candidates=%s | selected=%s | scores=%s | pruned=%s",
+            chunk_id,
+            candidates[0].depth,
+            parent_key or "ROOT",
+            [node.key for node in candidates],
+            [node.key for node, _ in selected],
+            [round(score, 3) for _, score in selected],
+            len(candidates) - len(selected),
             extra={
+                "chunk_id": chunk_id,
                 "depth": candidates[0].depth,
                 "parent_bqdomain_key": parent_key,
                 "candidate_count": len(candidates),
@@ -103,9 +134,11 @@ class DfsTagger:
 
         async def descend(node: BQNode) -> list[BQTagDetail]:
             if node.is_leaf or node.depth >= self.tree.max_depth:
-                detail = await self._evaluate_leaf(text, node, metrics)
+                detail = await self._evaluate_leaf(text, node, metrics, chunk_id)
                 return [detail] if detail else []
-            return await self._dfs(text, node.children, metrics, parent_key=node.key)
+            return await self._dfs(
+                text, node.children, metrics, parent_key=node.key, chunk_id=chunk_id
+            )
 
         branches = await asyncio.gather(
             *(descend(node) for node, _ in selected), return_exceptions=True
@@ -121,7 +154,7 @@ class DfsTagger:
         return [detail for branch in branches for detail in branch]  # type: ignore[union-attr]
 
     async def _evaluate_leaf(
-        self, text: str, node: BQNode, metrics: _CallMetrics
+        self, text: str, node: BQNode, metrics: _CallMetrics, chunk_id: str
     ) -> BQTagDetail | None:
         evaluation = await self.llm.evaluate_leaf(text, node)
         metrics.add(evaluation.attempts, evaluation.latency_ms)
@@ -129,6 +162,13 @@ class DfsTagger:
         if not isinstance(response, LeafResponse):
             raise TypeError("leaf LLM call returned the wrong response type")
         if response.relevance_score < self.settings.leaf_threshold:
+            LOGGER.info(
+                "최종 판정 | chunk=%s | bq=%s | score=%.3f | accepted=false",
+                chunk_id,
+                node.key,
+                response.relevance_score,
+                extra={"chunk_id": chunk_id, "depth": node.depth},
+            )
             return None
 
         allowed = {(item.seqno, item.name) for item in node.keywords}
@@ -141,7 +181,7 @@ class DfsTagger:
                 seen.add(identity)
             if len(selected) >= self.settings.max_keywords_per_bq:
                 break
-        return BQTagDetail(
+        detail = BQTagDetail(
             bqdomain_key=node.key,
             bqdomain_nm=node.name,
             leaf_entity_nm=node.name,
@@ -150,6 +190,34 @@ class DfsTagger:
             lv1_bqdomain_nm=node.lv1_name,
             target_keywords=selected,
         )
+        LOGGER.info(
+            "최종 판정 | chunk=%s | bq=%s | score=%.3f | keywords=%s | accepted=true",
+            chunk_id,
+            node.key,
+            response.relevance_score,
+            [item.name for item in selected],
+            extra={"chunk_id": chunk_id, "depth": node.depth},
+        )
+        return detail
+
+    def _log_selected_paths(self, chunk_id: str, selected_keys: list[str]) -> None:
+        paths = [self._key_path(key) for key in selected_keys]
+        LOGGER.info(
+            "최종 선택 경로 | chunk=%s | paths=%s",
+            chunk_id,
+            " || ".join(paths) if paths else "NONE",
+            extra={"chunk_id": chunk_id, "selected_paths": paths},
+        )
+
+    def _key_path(self, leaf_key: str) -> str:
+        keys: list[str] = []
+        node = self.tree.nodes[leaf_key]
+        while True:
+            keys.append(node.key)
+            if node.parent_key is None:
+                break
+            node = self.tree.nodes[node.parent_key]
+        return " > ".join(reversed(keys))
 
     @staticmethod
     def _response(

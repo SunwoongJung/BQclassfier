@@ -68,7 +68,10 @@ class DfsTaggerTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         settings = Settings(min_chunk_text_length=1, max_bq_tags_per_chunk=5)
-        response = await DfsTagger(make_tree(), llm, settings).tag(Chunk("C1", "useful text"))
+        with self.assertLogs("bq_tagging.dfs_tagger", level="INFO") as captured:
+            response = await DfsTagger(make_tree(), llm, settings).tag(
+                Chunk("C1", "useful text")
+            )
 
         self.assertEqual(response.tagging_status, "TAGGED")
         self.assertEqual(response.bqdomain_keys, ["A1", "B"])
@@ -77,6 +80,11 @@ class DfsTaggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("A1",), llm.candidate_calls)
         self.assertNotIn(("A",), llm.candidate_calls)
         self.assertEqual(response.llm_call_count, 5)
+        final_path_logs = [
+            line for line in captured.output if "최종 선택 경로" in line
+        ]
+        self.assertEqual(len(final_path_logs), 1)
+        self.assertIn("paths=R > A > A1 || R > B", final_path_logs[0])
 
     async def test_prunes_intermediate_score_and_limits_top_n(self) -> None:
         llm = FakeLLM(
@@ -143,11 +151,15 @@ class DfsTaggerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_short_text_is_untagged_without_llm(self) -> None:
         llm = FakeLLM({}, {})
-        response = await DfsTagger(make_tree(), llm, Settings(min_chunk_text_length=10)).tag(
-            Chunk("C1", "short")
-        )
+        with self.assertLogs("bq_tagging.dfs_tagger", level="INFO") as captured:
+            response = await DfsTagger(
+                make_tree(), llm, Settings(min_chunk_text_length=10)
+            ).tag(Chunk("C1", "short"))
         self.assertEqual(response.tagging_status, "UNTAGGED")
         self.assertEqual(response.llm_call_count, 0)
+        self.assertTrue(
+            any("최종 선택 경로 | chunk=C1 | paths=NONE" in line for line in captured.output)
+        )
 
     async def test_exhausted_llm_error_becomes_failed(self) -> None:
         class BrokenLLM(FakeLLM):

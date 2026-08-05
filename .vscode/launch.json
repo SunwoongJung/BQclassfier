@@ -1,0 +1,46 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Ollama - 전체 청크 로그",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "bq_tagging.llm_smoke_test",
+      "args": [
+        "--all",
+        "--output",
+        "outputs/ollama_results.jsonl"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "PYTHONUTF8": "1",
+        "LOG_FORMAT": "text",
+        "LOG_INCLUDE_CHUNK_TEXT": "true",
+        "LOG_CHUNK_PREVIEW_CHARS": "100"
+      },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Ollama - CHUNK_001 로그",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "bq_tagging.llm_smoke_test",
+      "args": [
+        "--chunk-id",
+        "CHUNK_001"
+      ],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "PYTHONUTF8": "1",
+        "LOG_FORMAT": "text",
+        "LOG_INCLUDE_CHUNK_TEXT": "true",
+        "LOG_CHUNK_PREVIEW_CHARS": "100"
+      },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

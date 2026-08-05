@@ -40,7 +40,7 @@ def setup_logging(settings: Settings) -> None:
         formatter = JsonFormatter()
     else:
         formatter = logging.Formatter(
-            "%(asctime)s %(levelname)s %(name)s %(message)s"
+            "%(asctime)s | %(levelname)s | %(message)s"
         )
     console = logging.StreamHandler()
     console.setFormatter(formatter)
@@ -56,3 +56,5 @@ def setup_logging(settings: Settings) -> None:
     root.setLevel(settings.log_level)
     root.addHandler(console)
     root.addHandler(rotating)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
