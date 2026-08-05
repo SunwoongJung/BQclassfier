@@ -1,25 +1,31 @@
-"""Oracle adapter driven entirely by the external schema mapping."""
+"""Oracle input/output adapter driven by external SQL files."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
 from .config import Settings
-from .models import BQDomain, TagResponse, TargetKeyword
-from .schema_config import SchemaMapping
+from .models import BQDomain, Chunk, TagResponse, TargetKeyword
+from .pipeline_config import (
+    OracleChunkSource,
+    OutputOperation,
+    PipelineConfig,
+    bind_names,
+)
 
 
 class OracleRepository:
     def __init__(
         self,
         settings: Settings,
-        schema: SchemaMapping | None = None,
+        pipeline: PipelineConfig | None = None,
         pool: Any | None = None,
     ):
         self.settings = settings
-        self.schema = schema or SchemaMapping.load(settings.schema_config_path)
+        self.pipeline = pipeline or PipelineConfig.load(settings.pipeline_config_path)
         if pool is None:
             try:
                 import oracledb
@@ -37,93 +43,41 @@ class OracleRepository:
         self._pool = pool
 
     def load_bq_domains(self) -> list[BQDomain]:
-        oracle = self.schema.oracle
-        domain_columns = oracle.columns.bq_domain
-        optional_columns = [
-            ("business_query", domain_columns.business_query),
-            ("description", domain_columns.description),
-            ("include_criteria", domain_columns.include_criteria),
-            ("exclude_criteria", domain_columns.exclude_criteria),
-        ]
-        selected_optional = [(name, column) for name, column in optional_columns if column]
-        domain_select = [
-            f"d.{domain_columns.key}",
-            f"d.{domain_columns.parent_key}",
-            f"d.{domain_columns.name}",
-            *(f"d.{column}" for _, column in selected_optional),
-        ]
-        active_filter = (
-            f" WHERE d.{domain_columns.active} = :active" if domain_columns.active else ""
-        )
-        domain_sql = f"""
-            SELECT {', '.join(domain_select)}
-              FROM {oracle.table('bq_domain')} d
-             {active_filter}
-             ORDER BY d.{domain_columns.key}
-        """
-
-        map_columns = oracle.columns.keyword_map
-        keyword_columns = oracle.columns.keyword
-        deleted_filter = (
-            f" WHERE k.{keyword_columns.deleted} = :not_deleted"
-            if keyword_columns.deleted
-            else ""
-        )
-        keyword_sql = f"""
-            SELECT m.{map_columns.bq_key}, k.{keyword_columns.seqno}, k.{keyword_columns.name}
-              FROM {oracle.table('bq_keyword_map')} m
-              JOIN {oracle.table('bq_keyword')} k
-                ON k.{keyword_columns.seqno} = m.{map_columns.keyword_seqno}
-             {deleted_filter}
-             ORDER BY m.{map_columns.bq_key}, k.{keyword_columns.seqno}
-        """
-
-        domain_data: dict[str, dict[str, Any]] = {}
+        source = self.pipeline.sources.bq
+        sql = self.pipeline.read_select_sql(source.sql_file)
+        domains: dict[str, dict[str, Any]] = {}
         with self._pool.acquire() as connection:
             with connection.cursor() as cursor:
-                domain_params = (
-                    {"active": oracle.values.active} if domain_columns.active else {}
-                )
-                cursor.execute(domain_sql, **domain_params)
-                logical_fields = [
-                    "key",
-                    "parent_key",
-                    "name",
-                    *(name for name, _ in selected_optional),
-                ]
-                for row in cursor:
-                    values = dict(zip(logical_fields, row, strict=True))
-                    key = str(values["key"])
-                    if key in domain_data:
-                        raise ValueError(f"duplicate BQ Domain Key from Oracle: {key}")
-                    domain_data[key] = {
-                        "parent_key": (
-                            str(values["parent_key"])
-                            if values["parent_key"] is not None
-                            else None
+                cursor.execute(sql, **_bind_values(sql, source.binds))
+                for raw_row in cursor:
+                    row = _row_dict(cursor, raw_row)
+                    key = str(_mapped(row, source.columns.key, required=True))
+                    current_values = {
+                        "parent_key": _optional_text(row, source.columns.parent_key),
+                        "name": str(_mapped(row, source.columns.name, required=True)),
+                        "business_query": _optional_text(row, source.columns.business_query) or "",
+                        "description": _optional_text(row, source.columns.description) or "",
+                        "include_criteria": _text_list(
+                            _mapped(row, source.columns.include_criteria)
                         ),
-                        "name": str(values["name"]),
-                        "business_query": _text(values.get("business_query")),
-                        "description": _text(values.get("description")),
-                        "include_criteria": _text_list(values.get("include_criteria")),
-                        "exclude_criteria": _text_list(values.get("exclude_criteria")),
-                        "keywords": {},
+                        "exclude_criteria": _text_list(
+                            _mapped(row, source.columns.exclude_criteria)
+                        ),
                     }
+                    current = domains.get(key)
+                    if current is None:
+                        current = {**current_values, "keywords": {}}
+                        domains[key] = current
+                    elif any(current[name] != value for name, value in current_values.items()):
+                        raise ValueError(f"inconsistent repeated BQ Domain Key: {key}")
 
-                keyword_params = (
-                    {"not_deleted": oracle.values.not_deleted}
-                    if keyword_columns.deleted
-                    else {}
-                )
-                cursor.execute(keyword_sql, **keyword_params)
-                for key, seqno, keyword_name in cursor:
-                    current = domain_data.get(str(key))
-                    if current is not None and seqno is not None and keyword_name is not None:
+                    seqno = _mapped(row, source.columns.keyword_seqno)
+                    keyword_name = _mapped(row, source.columns.keyword_name)
+                    if seqno is not None and keyword_name is not None:
                         identity = (int(seqno), str(keyword_name))
                         current["keywords"][identity] = TargetKeyword(
                             seqno=identity[0], name=identity[1]
                         )
-
         return [
             BQDomain(
                 key=key,
@@ -135,88 +89,57 @@ class OracleRepository:
                 include_criteria=value["include_criteria"],
                 exclude_criteria=value["exclude_criteria"],
             )
-            for key, value in domain_data.items()
+            for key, value in domains.items()
         ]
+
+    def iter_chunks(
+        self, *, limit: int | None = None, chunk_id: str | None = None
+    ) -> Iterator[Chunk]:
+        source = self.pipeline.sources.chunks
+        if not isinstance(source, OracleChunkSource):
+            raise ValueError("configured chunk source is not oracle_sql")
+        sql = self.pipeline.read_select_sql(source.sql_file)
+        values = dict(source.binds)
+        if source.chunk_id_bind:
+            values[source.chunk_id_bind] = chunk_id
+        elif chunk_id is not None:
+            raise ValueError("--chunk-id requires chunk_id_bind in Oracle chunk source")
+        if source.limit_bind:
+            values[source.limit_bind] = limit
+        emitted = 0
+        with self._pool.acquire() as connection:
+            with connection.cursor() as cursor:
+                cursor.arraysize = self.settings.chunk_read_batch_size
+                cursor.execute(sql, **_bind_values(sql, values))
+                for raw_row in cursor:
+                    row = _row_dict(cursor, raw_row)
+                    current_chunk_id = str(
+                        _mapped(row, source.columns.chunk_id, required=True)
+                    )
+                    if chunk_id is not None and current_chunk_id != chunk_id:
+                        continue
+                    if limit is not None and emitted >= limit:
+                        break
+                    yield Chunk(
+                        chunk_id=current_chunk_id,
+                        text=str(_mapped(row, source.columns.text, required=True) or ""),
+                        doc_id=_optional_text(row, source.columns.document_id),
+                        metadata={
+                            logical_name: _mapped(row, result_column)
+                            for logical_name, result_column in source.columns.metadata.items()
+                            if _mapped(row, result_column) is not None
+                        },
+                    )
+                    emitted += 1
 
     def save_tag_response(self, response: TagResponse) -> None:
-        oracle = self.schema.oracle
-        summary = oracle.columns.tag_summary
-        detail = oracle.columns.bq_tag
-        keyword = oracle.columns.target_keyword
-
-        delete_keywords = (
-            f"DELETE FROM {oracle.table('target_keyword')} "
-            f"WHERE {keyword.chunk_id} = :chunk_id"
-        )
-        delete_details = (
-            f"DELETE FROM {oracle.table('bq_tag')} "
-            f"WHERE {detail.chunk_id} = :chunk_id"
-        )
-        insert_detail = f"""
-            INSERT INTO {oracle.table('bq_tag')}
-                ({detail.chunk_id}, {detail.bq_key}, {detail.bq_name}, {detail.leaf_name},
-                 {detail.relevance_score}, {detail.lv1_key}, {detail.lv1_name})
-            VALUES (:chunk_id, :bq_key, :bq_name, :leaf_name, :relevance,
-                    :lv1_key, :lv1_name)
-        """
-        insert_keyword = f"""
-            INSERT INTO {oracle.table('target_keyword')}
-                ({keyword.chunk_id}, {keyword.bq_key}, {keyword.seqno}, {keyword.name})
-            VALUES (:chunk_id, :bq_key, :seqno, :keyword_name)
-        """
-        merge_summary = f"""
-            MERGE INTO {oracle.table('tag_summary')} target
-            USING (SELECT :chunk_id AS {summary.chunk_id} FROM dual) source
-               ON (target.{summary.chunk_id} = source.{summary.chunk_id})
-            WHEN MATCHED THEN UPDATE SET
-                 target.{summary.status} = :status,
-                 target.{summary.llm_call_count} = :llm_calls,
-                 target.{summary.tagged_at} = :tagged_at,
-                 target.{summary.error} = :error
-            WHEN NOT MATCHED THEN INSERT
-                ({summary.chunk_id}, {summary.status}, {summary.llm_call_count},
-                 {summary.tagged_at}, {summary.error})
-            VALUES (:chunk_id, :status, :llm_calls, :tagged_at, :error)
-        """
-        detail_rows = [
-            {
-                "chunk_id": response.chunk_id,
-                "bq_key": item.bqdomain_key,
-                "bq_name": item.bqdomain_nm,
-                "leaf_name": item.leaf_entity_nm,
-                "relevance": item.relevance_score,
-                "lv1_key": item.lv1_bqdomain_key,
-                "lv1_name": item.lv1_bqdomain_nm,
-            }
-            for item in response.bq_tag_details
-        ]
-        keyword_rows = [
-            {
-                "chunk_id": response.chunk_id,
-                "bq_key": item.bqdomain_key,
-                "seqno": selected.seqno,
-                "keyword_name": selected.name,
-            }
-            for item in response.bq_tag_details
-            for selected in item.target_keywords
-        ]
+        rows_by_source = _tag_rows(response)
+        operations = self.pipeline.output.chunk_operations
         with self._pool.acquire() as connection:
             try:
                 with connection.cursor() as cursor:
-                    cursor.execute(delete_keywords, chunk_id=response.chunk_id)
-                    cursor.execute(delete_details, chunk_id=response.chunk_id)
-                    if detail_rows:
-                        cursor.executemany(insert_detail, detail_rows)
-                    if keyword_rows:
-                        cursor.executemany(insert_keyword, keyword_rows)
-                    cursor.execute(
-                        merge_summary,
-                        chunk_id=response.chunk_id,
-                        status=str(response.tagging_status),
-                        llm_calls=response.llm_call_count,
-                        tagged_at=response.tagged_at,
-                        error=response.error,
-                    )
+                    for operation in operations:
+                        self._execute_operation(cursor, operation, rows_by_source)
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -225,38 +148,116 @@ class OracleRepository:
     def save_batch_log(
         self, batch_id: str, started_at: datetime, finished_at: datetime, summary: dict[str, Any]
     ) -> None:
-        oracle = self.schema.oracle
-        columns = oracle.columns.batch_log
-        sql = f"""
-            INSERT INTO {oracle.table('batch_log')}
-                ({columns.batch_id}, {columns.started_at},
-                 {columns.finished_at}, {columns.summary_json})
-            VALUES (:batch_id, :started_at, :finished_at, :summary_json)
-        """
+        row = {
+            "batch_id": batch_id,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "summary_json": json.dumps(summary, ensure_ascii=False),
+            **summary,
+        }
+        rows_by_source = {"batch_summary": [row]}
+        operations = self.pipeline.output.batch_operations
+        if not operations:
+            return
         with self._pool.acquire() as connection:
             try:
                 with connection.cursor() as cursor:
-                    cursor.execute(
-                        sql,
-                        batch_id=batch_id,
-                        started_at=started_at,
-                        finished_at=finished_at,
-                        summary_json=json.dumps(summary, ensure_ascii=False),
-                    )
+                    for operation in operations:
+                        self._execute_operation(cursor, operation, rows_by_source)
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
 
+    def _execute_operation(
+        self,
+        cursor: Any,
+        operation: OutputOperation,
+        rows_by_source: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        sql = self.pipeline.read_dml_sql(operation.sql_file)
+        source_rows = rows_by_source.get(operation.row_source, [])
+        if not source_rows:
+            return
+        rows = [_merge_and_bind(sql, row, operation.binds) for row in source_rows]
+        if operation.row_source in {"bq_details", "target_keywords"}:
+            cursor.executemany(sql, rows)
+        else:
+            cursor.execute(sql, **rows[0])
+
     def close(self) -> None:
         self._pool.close()
 
 
-def _text(value: Any) -> str:
+def _tag_rows(response: TagResponse) -> dict[str, list[dict[str, Any]]]:
+    response_row = {
+        "chunk_id": response.chunk_id,
+        "status": str(response.tagging_status),
+        "bqdomain_keys_json": json.dumps(response.bqdomain_keys, ensure_ascii=False),
+        "lv1_bqdomain_keys_json": json.dumps(response.lv1_bqdomain_keys, ensure_ascii=False),
+        "target_keywords_json": json.dumps(response.target_keywords, ensure_ascii=False),
+        "llm_call_count": response.llm_call_count,
+        "tagged_at": response.tagged_at,
+        "error": response.error,
+        "llm_latency_ms": response.llm_latency_ms,
+        "retry_count": response.retry_count,
+    }
+    detail_rows = [
+        {
+            "chunk_id": response.chunk_id,
+            "bq_key": detail.bqdomain_key,
+            "bq_name": detail.bqdomain_nm,
+            "leaf_name": detail.leaf_entity_nm,
+            "relevance_score": detail.relevance_score,
+            "lv1_key": detail.lv1_bqdomain_key,
+            "lv1_name": detail.lv1_bqdomain_nm,
+            "target_keywords_json": json.dumps(
+                [item.model_dump() for item in detail.target_keywords], ensure_ascii=False
+            ),
+        }
+        for detail in response.bq_tag_details
+    ]
+    keyword_rows = [
+        {
+            "chunk_id": response.chunk_id,
+            "bq_key": detail.bqdomain_key,
+            "seqno": keyword.seqno,
+            "keyword_name": keyword.name,
+        }
+        for detail in response.bq_tag_details
+        for keyword in detail.target_keywords
+    ]
+    return {
+        "response": [response_row],
+        "bq_details": detail_rows,
+        "target_keywords": keyword_rows,
+    }
+
+
+def _row_dict(cursor: Any, row: Any) -> dict[str, Any]:
+    columns = [str(item[0]).upper() for item in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+def _mapped(row: dict[str, Any], result_column: str | None, required: bool = False) -> Any:
+    if result_column is None:
+        return None
+    key = result_column.upper()
+    if key not in row:
+        if required:
+            raise ValueError(f"configured result column not returned by SELECT: {result_column}")
+        return None
+    return row[key]
+
+
+def _optional_text(row: dict[str, Any], result_column: str | None) -> str | None:
+    value = _mapped(row, result_column)
+    if value is None:
+        return None
     reader = getattr(value, "read", None)
     if callable(reader):
         value = reader()
-    return "" if value is None else str(value)
+    return str(value)
 
 
 def _text_list(value: Any) -> tuple[str, ...]:
@@ -275,3 +276,20 @@ def _text_list(value: Any) -> tuple[str, ...]:
         if isinstance(parsed, list):
             return tuple(str(item) for item in parsed)
     return (str(value),)
+
+
+def _bind_values(sql: str, values: dict[str, Any]) -> dict[str, Any]:
+    required = bind_names(sql)
+    missing = sorted(required - values.keys())
+    if missing:
+        raise ValueError("missing SQL bind values: " + ", ".join(missing))
+    return {name: values[name] for name in required}
+
+
+def _merge_and_bind(
+    sql: str, row: dict[str, Any], static_binds: dict[str, Any]
+) -> dict[str, Any]:
+    duplicates = row.keys() & static_binds.keys()
+    if duplicates:
+        raise ValueError("output static binds conflict with row fields: " + ", ".join(duplicates))
+    return _bind_values(sql, {**row, **static_binds})

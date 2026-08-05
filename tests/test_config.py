@@ -27,7 +27,31 @@ class ConfigTests(unittest.TestCase):
 
     def test_runtime_validation_lists_missing_values(self) -> None:
         with self.assertRaisesRegex(ValueError, "MILVUS_URI"):
-            Settings().validate_runtime()
+            Settings(
+                openai_base_url="http://localhost/v1",
+                openai_api_key="test",
+                llm_model_intermediate="model",
+                llm_model_leaf="model",
+            ).validate_runtime()
+
+    def test_llm_only_validation_does_not_require_databases(self) -> None:
+        Settings(
+            openai_base_url="http://localhost/v1",
+            openai_api_key="test",
+            llm_model_intermediate="model",
+            llm_model_leaf="model",
+        ).validate_llm_runtime()
+
+    def test_oracle_chunk_mode_does_not_require_milvus(self) -> None:
+        Settings(
+            oracle_user="user",
+            oracle_password="password",
+            oracle_dsn="dsn",
+            openai_base_url="http://localhost/v1",
+            openai_api_key="test",
+            llm_model_intermediate="model",
+            llm_model_leaf="model",
+        ).validate_runtime(require_milvus=False)
 
 
 if __name__ == "__main__":

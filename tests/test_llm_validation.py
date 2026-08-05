@@ -20,9 +20,11 @@ class FakeCompletions:
     def __init__(self, contents: list[str]):
         self.contents = iter(contents)
         self.calls = 0
+        self.last_kwargs = None
 
     async def create(self, **kwargs):
         self.calls += 1
+        self.last_kwargs = kwargs
         return api_response(next(self.contents))
 
 
@@ -71,6 +73,18 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LLMCallError) as context:
             await llm.select_children("text", [node])
         self.assertEqual(context.exception.attempts, 1)
+
+    async def test_optional_reasoning_effort_is_forwarded(self) -> None:
+        client = FakeClient(['{"results":[]}'])
+        settings = Settings(
+            llm_model_intermediate="model",
+            llm_reasoning_effort="none",
+            llm_max_retries=0,
+        )
+        llm = OpenAICompatibleLLM(settings, client=client)
+        node = BQNode("A", None, "Area", depth=1, path=("Area",))
+        await llm.select_children("text", [node])
+        self.assertEqual(client.completions.last_kwargs["reasoning_effort"], "none")
 
 
 if __name__ == "__main__":

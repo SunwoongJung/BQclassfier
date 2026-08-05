@@ -6,7 +6,7 @@ from pathlib import Path
 
 from bq_tagging.config import Settings
 from bq_tagging.milvus_reader import MilvusReader
-from bq_tagging.schema_config import SchemaMapping
+from bq_tagging.pipeline_config import PipelineConfig
 
 
 class FakeIterator:
@@ -46,9 +46,11 @@ class MilvusReaderTests(unittest.TestCase):
         self.assertTrue(client.iterator.closed)
 
     def test_custom_collection_and_field_mapping_is_used(self) -> None:
-        data = json.loads(Path("schema.example.json").read_text(encoding="utf-8"))
-        data["milvus"] = {
+        data = json.loads(Path("pipeline.example.json").read_text(encoding="utf-8"))
+        data["sources"]["chunks"] = {
+            "type": "milvus",
             "collection": "CUSTOM_CHUNKS",
+            "query_filter": "",
             "fields": {
                 "chunk_id": "item_key",
                 "text": "raw_text",
@@ -56,10 +58,10 @@ class MilvusReaderTests(unittest.TestCase):
                 "metadata": {},
             },
         }
-        schema = SchemaMapping.model_validate(data)
+        pipeline = PipelineConfig.model_validate(data)
         client = FakeMilvusClient()
         client.iterator.pages = iter([[{"item_key": "1", "raw_text": "text"}], []])
-        chunks = list(MilvusReader(Settings(), schema=schema, client=client).iter_chunks())
+        chunks = list(MilvusReader(Settings(), pipeline=pipeline, client=client).iter_chunks())
         self.assertEqual(chunks[0].text, "text")
         self.assertEqual(client.kwargs["collection_name"], "CUSTOM_CHUNKS")
         self.assertEqual(client.kwargs["output_fields"], ["item_key", "raw_text"])

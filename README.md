@@ -7,12 +7,14 @@ Milvus의 청크 원문을 읽고 Oracle의 BQ 계층을 OpenAI 호환 LLM으로
 
 ```text
 main.py                     CLI 및 객체 연결
-schema.example.json         물리 스키마/테이블/컬럼 매핑
-SCHEMA_MAPPING.md           매핑 파일 작성 방법
+pipeline.example.json       Milvus 청크 + Oracle BQ/출력 구성
+pipeline.oracle-chunks.example.json  Oracle 청크 입력 구성 예시
+PIPELINE_CONFIG.md          외부 SELECT/DML 및 bind 계약
+sql/                        입력 SELECT와 출력 DML
 sample_data/                가상 청크/BQ/결과 예시
 bq_tagging/
   config.py                 환경변수 로드/검증
-  schema_config.py          JSON 스키마 매핑 검증
+  pipeline_config.py        Pipeline JSON과 SQL 안전 검증
   models.py                 데이터 모델
   bq_tree.py                BQ 트리 구성/검증
   llm_client.py, prompts.py LLM 호출/프롬프트
@@ -46,31 +48,31 @@ python -m pip install -r requirements.txt
 copy .env.example .env
 ```
 
-물리 데이터 구조는 `.env`가 아니라 `SCHEMA_CONFIG_PATH`가 가리키는 JSON 파일에서
-설정합니다. [SCHEMA_MAPPING.md](SCHEMA_MAPPING.md)에 필드별 설명이 있습니다.
+입력과 출력의 물리 구조는 `.env`가 아니라 `PIPELINE_CONFIG_PATH`가 가리키는 JSON과
+별도 SQL 파일에서 설정합니다. [PIPELINE_CONFIG.md](PIPELINE_CONFIG.md)에 입력 컬럼
+매핑과 출력 bind 계약이 있습니다.
 
 ```dotenv
-SCHEMA_CONFIG_PATH=./schema.production.json
+PIPELINE_CONFIG_PATH=./pipeline.production.json
 ```
 
-`schema.example.json`을 복사하여 다음을 실제 환경에 맞춥니다.
+`pipeline.example.json`과 `sql/`을 복사하여 다음을 실제 환경에 맞춥니다.
 
-- Milvus Collection, 청크 ID·원문·문서 ID·추가 메타데이터 필드
-- Oracle Schema/Owner와 BQ 원천 테이블
-- 결과 테이블 및 테이블별 컬럼
-- 활성 BQ와 미삭제 Keyword의 실제 코드값
-- 선택적 BQ 질문·설명·포함·제외 기준 컬럼
+- Milvus Collection, filter, 청크 ID·원문·메타데이터 필드
+- 또는 Oracle 청크 SELECT와 결과 컬럼 매핑
+- Oracle BQ/Keyword SELECT, bind 값, 결과 컬럼 매핑
+- 결과 테이블의 INSERT·UPDATE·DELETE·MERGE SQL과 실행 순서
 
-이 초안은 다음 논리 결과 구조를 기준으로 DML만 실행하며 DDL, 인덱스, 시퀀스
-생성은 하지 않습니다.
+코드는 `TagResponse`를 다음 네 가지 논리 행 소스로 변환하고, Pipeline에 정의한 DML에
+필요한 bind만 전달합니다.
 
 - 요약: `CHUNK_ID`, `TAGGING_STATUS`, `LLM_CALL_COUNT`, `TAGGED_AT`, `ERROR_MESSAGE`
 - BQ 상세: `CHUNK_ID`, `BQDOMAIN_KEY`, 이름, leaf 이름, 관련도, Lv1 Key/이름
 - Keyword: `CHUNK_ID`, `BQDOMAIN_KEY`, Keyword SEQNO/이름
 - 배치 로그: `BATCH_ID`, `STARTED_AT`, `FINISHED_AT`, `SUMMARY_JSON`
 
-Schema, Collection, Table, Column명은 시작 시 `^[A-Za-z][A-Za-z0-9_$#]*$`
-형식으로 검증합니다. 데이터 값은 모두 Oracle bind 변수로 전달됩니다.
+입력 SQL은 `SELECT/WITH`, 출력 SQL은 `INSERT/UPDATE/DELETE/MERGE`만 허용합니다.
+DDL과 다중 문장은 거부합니다.
 
 ## 가상 데이터
 
@@ -100,6 +102,38 @@ python main.py --chunk-id CHUNK_001
 `UNTAGGED`로 저장합니다. Milvus에서는 지정한 ID, 원문, 선택적 문서 ID 필드만
 조회하므로 벡터 필드는 로드하지 않습니다.
 
+## Ollama 로컬 LLM 테스트
+
+Ollama의 OpenAI 호환 API를 사용하므로 애플리케이션 코드는 사내 OpenAI 호환 LLM과
+공유합니다. 로컬 설정 예시는 `.env.ollama.example`에 있습니다.
+
+```bash
+copy .env.ollama.example .env
+python -m bq_tagging.llm_smoke_test --chunk-id CHUNK_001
+```
+
+현재 로컬 예시는 다음 값을 사용합니다.
+
+```dotenv
+OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+OPENAI_API_KEY=ollama
+LLM_MODEL_INTERMEDIATE=qwen3.5:4b-q8_0
+LLM_MODEL_LEAF=qwen3.5:4b-q8_0
+LLM_REASONING_EFFORT=none
+```
+
+Qwen 3.5는 기본 추론 과정이 출력 토큰을 사용할 수 있으므로 로컬 테스트에서는
+`LLM_REASONING_EFFORT=none`으로 JSON 응답만 생성합니다. 사내 서버가 이 매개변수를
+지원하지 않으면 값을 비워 요청에서 제외합니다.
+
+사내 LLM으로 전환할 때는 URL, Key, 중간/최종 모델명과 필요 시 reasoning 설정만
+변경합니다. 나머지 DFS와 프롬프트 코드는 동일하게 사용합니다. `.env`는 Git에서
+제외되며 `.env.ollama.example`만 공유합니다.
+
+로컬 4B 모델은 연결 및 DFS 기능 확인에는 적합하지만, 유사 Keyword를 과잉 선택할 수
+있습니다. 실제 품질 평가는 업무 담당자가 확정한 BQ 설명, 포함·제외 기준, 정답 데이터로
+별도 수행해야 합니다. 스모크 테스트 성공은 분류 정확도 보장을 의미하지 않습니다.
+
 ## 테스트
 
 테스트는 Milvus, Oracle, LLM을 Fake로 교체하므로 접속정보 없이 실행됩니다.
@@ -118,7 +152,7 @@ pytest -q
 
 ## 저장 결과 확인 예시
 
-아래 이름은 `schema.example.json` 기준이므로 실제 스키마에 맞게 변경합니다.
+아래 이름은 `sql/` 예시 파일 기준이므로 실제 스키마에 맞게 변경합니다.
 
 ```sql
 SELECT *

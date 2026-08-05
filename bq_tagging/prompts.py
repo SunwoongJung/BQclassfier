@@ -47,6 +47,9 @@ def leaf_prompt(text: str, node: BQNode) -> str:
     }
     return (
         "Evaluate this final BQ and select zero or more keywords only from the allowed list. "
+        "Select a keyword only when the chunk directly mentions it or provides strong, specific "
+        "evidence for it. A keyword being generally related to the BQ is not enough. "
+        "Return an empty target_keywords list when no allowed keyword is supported. "
         'Return {"relevance_score":0.0,"target_keywords":[{"seqno":1,"name":"..."}]}.\n'
         f"BQ: {json.dumps(candidate, ensure_ascii=False)}\n"
         f"Allowed keywords: {json.dumps(keywords, ensure_ascii=False)}\n"

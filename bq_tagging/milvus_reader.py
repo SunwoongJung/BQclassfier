@@ -8,19 +8,22 @@ from typing import Any
 
 from .config import Settings
 from .models import Chunk
-from .schema_config import SchemaMapping
+from .pipeline_config import MilvusChunkSource, PipelineConfig
 
 
 class MilvusReader:
     def __init__(
         self,
         settings: Settings,
-        schema: SchemaMapping | None = None,
+        pipeline: PipelineConfig | None = None,
         client: Any | None = None,
     ):
         self.settings = settings
-        self.schema = schema or SchemaMapping.load(settings.schema_config_path)
-        self.mapping = self.schema.milvus
+        self.pipeline = pipeline or PipelineConfig.load(settings.pipeline_config_path)
+        mapping = self.pipeline.sources.chunks
+        if not isinstance(mapping, MilvusChunkSource):
+            raise ValueError("configured chunk source is not Milvus")
+        self.mapping = mapping
         if client is None:
             try:
                 from pymilvus import MilvusClient
@@ -43,7 +46,7 @@ class MilvusReader:
     def iter_chunks(
         self, *, limit: int | None = None, chunk_id: str | None = None
     ) -> Iterator[Chunk]:
-        expression = self.settings.milvus_query_expr.strip()
+        expression = self.mapping.query_filter.strip()
         fields = self.mapping.fields
         if chunk_id is not None:
             exact = f"{fields.chunk_id} == {json.dumps(chunk_id)}"
@@ -60,7 +63,7 @@ class MilvusReader:
         )
         iterator = self._client.query_iterator(
             collection_name=self.mapping.collection,
-            batch_size=self.settings.milvus_read_batch_size,
+            batch_size=self.settings.chunk_read_batch_size,
             filter=expression,
             output_fields=output_fields,
         )

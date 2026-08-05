@@ -16,7 +16,7 @@ from bq_tagging.llm_client import OpenAICompatibleLLM
 from bq_tagging.logging_config import setup_logging
 from bq_tagging.milvus_reader import MilvusReader
 from bq_tagging.oracle_repository import OracleRepository
-from bq_tagging.schema_config import SchemaMapping
+from bq_tagging.pipeline_config import MilvusChunkSource, PipelineConfig
 
 
 def parse_args() -> argparse.Namespace:
@@ -31,8 +31,10 @@ def parse_args() -> argparse.Namespace:
 
 async def run(args: argparse.Namespace) -> int:
     settings = Settings.load()
-    settings.validate_runtime()
-    schema = SchemaMapping.load(settings.schema_config_path)
+    pipeline = PipelineConfig.load(settings.pipeline_config_path)
+    settings.validate_runtime(
+        require_milvus=isinstance(pipeline.sources.chunks, MilvusChunkSource)
+    )
     setup_logging(settings)
     logger = logging.getLogger(__name__)
     batch_id = uuid.uuid4().hex
@@ -42,16 +44,18 @@ async def run(args: argparse.Namespace) -> int:
     reader: MilvusReader | None = None
     llm: OpenAICompatibleLLM | None = None
     try:
-        repository = OracleRepository(settings, schema)
-        reader = MilvusReader(settings, schema)
+        repository = OracleRepository(settings, pipeline)
+        if isinstance(pipeline.sources.chunks, MilvusChunkSource):
+            reader = MilvusReader(settings, pipeline)
+            chunks = reader.iter_chunks(limit=args.limit, chunk_id=args.chunk_id)
+        else:
+            chunks = repository.iter_chunks(limit=args.limit, chunk_id=args.chunk_id)
         llm = OpenAICompatibleLLM(settings)
         domains = await asyncio.to_thread(repository.load_bq_domains)
         tree = build_bq_tree(domains, settings.max_dfs_depth)
         tagger = DfsTagger(tree, llm, settings)
         runner = BatchRunner(tagger, repository, settings)
-        await runner.run(
-            reader.iter_chunks(limit=args.limit, chunk_id=args.chunk_id), batch_id=batch_id
-        )
+        await runner.run(chunks, batch_id=batch_id)
         return 0
     finally:
         if llm is not None:

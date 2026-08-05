@@ -1,4 +1,4 @@
-"""Runtime settings; physical data schemas live in SCHEMA_CONFIG_PATH."""
+"""Runtime settings; physical queries and outputs live in PIPELINE_CONFIG_PATH."""
 
 from __future__ import annotations
 
@@ -12,15 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class Settings(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    schema_config_path: str = Field("./schema.example.json", alias="SCHEMA_CONFIG_PATH")
+    pipeline_config_path: str = Field("./pipeline.example.json", alias="PIPELINE_CONFIG_PATH")
 
     milvus_uri: str = Field("", alias="MILVUS_URI")
     milvus_token: str = Field("", alias="MILVUS_TOKEN")
     milvus_user: str = Field("", alias="MILVUS_USER")
     milvus_password: str = Field("", alias="MILVUS_PASSWORD")
     milvus_database: str = Field("default", alias="MILVUS_DATABASE")
-    milvus_query_expr: str = Field("", alias="MILVUS_QUERY_EXPR")
-    milvus_read_batch_size: int = Field(100, ge=1, alias="MILVUS_READ_BATCH_SIZE")
+    chunk_read_batch_size: int = Field(100, ge=1, alias="CHUNK_READ_BATCH_SIZE")
 
     oracle_user: str = Field("", alias="ORACLE_USER")
     oracle_password: str = Field("", alias="ORACLE_PASSWORD")
@@ -30,6 +29,7 @@ class Settings(BaseModel):
     openai_api_key: str = Field("", alias="OPENAI_API_KEY")
     llm_model_intermediate: str = Field("", alias="LLM_MODEL_INTERMEDIATE")
     llm_model_leaf: str = Field("", alias="LLM_MODEL_LEAF")
+    llm_reasoning_effort: str = Field("", alias="LLM_REASONING_EFFORT")
     llm_json_mode: bool = Field(True, alias="LLM_JSON_MODE")
     llm_temperature: float = Field(0.0, ge=0.0, le=2.0, alias="LLM_TEMPERATURE")
     llm_timeout_sec: float = Field(30.0, gt=0, alias="LLM_TIMEOUT_SEC")
@@ -85,21 +85,30 @@ class Settings(BaseModel):
                 values[alias] = os.environ[alias]
         return cls.model_validate(values)
 
-    def validate_runtime(self) -> None:
+    def validate_runtime(self, *, require_milvus: bool = True) -> None:
+        self.validate_llm_runtime()
         required = {
-            "MILVUS_URI": self.milvus_uri,
             "ORACLE_USER": self.oracle_user,
             "ORACLE_PASSWORD": self.oracle_password,
             "ORACLE_DSN": self.oracle_dsn,
+            "PIPELINE_CONFIG_PATH": self.pipeline_config_path,
+        }
+        if require_milvus:
+            required["MILVUS_URI"] = self.milvus_uri
+        missing = [name for name, value in required.items() if not str(value).strip()]
+        if missing:
+            raise ValueError("missing required settings: " + ", ".join(missing))
+
+    def validate_llm_runtime(self) -> None:
+        required = {
             "OPENAI_BASE_URL": self.openai_base_url,
             "OPENAI_API_KEY": self.openai_api_key,
             "LLM_MODEL_INTERMEDIATE": self.llm_model_intermediate,
             "LLM_MODEL_LEAF": self.llm_model_leaf,
-            "SCHEMA_CONFIG_PATH": self.schema_config_path,
         }
         missing = [name for name, value in required.items() if not str(value).strip()]
         if missing:
-            raise ValueError("missing required settings: " + ", ".join(missing))
+            raise ValueError("missing required LLM settings: " + ", ".join(missing))
 
 
 def _read_env_file(path: Path) -> dict[str, str]:

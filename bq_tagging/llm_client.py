@@ -119,6 +119,8 @@ class OpenAICompatibleLLM:
                 }
                 if self.settings.llm_json_mode:
                     kwargs["response_format"] = {"type": "json_object"}
+                if self.settings.llm_reasoning_effort:
+                    kwargs["reasoning_effort"] = self.settings.llm_reasoning_effort
                 async with self._semaphore:
                     result = await self._client.chat.completions.create(**kwargs)
                 elapsed_ms = (perf_counter() - started) * 1000
