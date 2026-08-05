@@ -3,6 +3,9 @@
 Milvus의 청크 원문을 읽고 Oracle의 BQ 계층을 OpenAI 호환 LLM으로 DFS 탐색한 뒤,
 정규화된 태깅 결과를 Oracle에 저장하는 작은 Python 배치 프로그램입니다.
 
+다른 환경이나 Codex에서 작업을 이어갈 때는 [CODEX_HANDOFF.md](CODEX_HANDOFF.md)를
+먼저 읽습니다. 기존 대화에서 확정된 설계, 검증 결과와 남은 작업이 정리되어 있습니다.
+
 ## 구성
 
 ```text
