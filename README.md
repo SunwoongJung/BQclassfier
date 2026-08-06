@@ -1,6 +1,6 @@
 # BQ Tagging Batch
 
-Milvus의 청크 원문을 읽고 Oracle의 BQ 계층을 OpenAI 호환 LLM으로 DFS 탐색한 뒤,
+Oracle의 청크 원문(또는 선택적으로 Milvus)을 읽고 Oracle의 BQ 계층을 OpenAI 호환 LLM으로 DFS 탐색한 뒤,
 정규화된 태깅 결과를 Oracle에 저장하는 작은 Python 배치 프로그램입니다.
 
 다른 환경이나 Codex에서 작업을 이어갈 때는 [CODEX_HANDOFF.md](CODEX_HANDOFF.md)를
@@ -10,8 +10,10 @@ Milvus의 청크 원문을 읽고 Oracle의 BQ 계층을 OpenAI 호환 LLM으로
 
 ```text
 main.py                     CLI 및 객체 연결
-pipeline.example.json       Milvus 청크 + Oracle BQ/출력 구성
+pipeline.example.json       Word 기준 Oracle 청크 + Oracle BQ/출력 구성
+pipeline.test.json          제공된 실제 스키마 기준 테스트 실행 구성
 pipeline.oracle-chunks.example.json  Oracle 청크 입력 구성 예시
+pipeline.milvus.example.json         선택적 Milvus 청크 입력 구성 예시
 PIPELINE_CONFIG.md          외부 SELECT/DML 및 bind 계약
 sql/                        입력 SELECT와 출력 DML
 sample_data/                가상 청크/BQ/결과 예시
@@ -56,10 +58,12 @@ copy .env.example .env
 매핑과 출력 bind 계약이 있습니다.
 
 ```dotenv
-PIPELINE_CONFIG_PATH=./pipeline.production.json
+PIPELINE_CONFIG_PATH=./pipeline.test.json
 ```
 
-`pipeline.example.json`과 `sql/`을 복사하여 다음을 실제 환경에 맞춥니다.
+현재 제공된 스키마로 테스트할 때는 `pipeline.test.json`과 `sql/`을 그대로 사용합니다.
+다른 환경에 적용할 때만 복사본을 만들고 실제 구조에 맞춥니다. Python 코드에는 물리
+테이블명, 컬럼명 또는 SELECT/DML을 추가하지 않습니다.
 
 - Milvus Collection, filter, 청크 ID·원문·메타데이터 필드
 - 또는 Oracle 청크 SELECT와 결과 컬럼 매핑
@@ -69,10 +73,14 @@ PIPELINE_CONFIG_PATH=./pipeline.production.json
 코드는 `TagResponse`를 다음 네 가지 논리 행 소스로 변환하고, Pipeline에 정의한 DML에
 필요한 bind만 전달합니다.
 
-- 요약: `CHUNK_ID`, `TAGGING_STATUS`, `LLM_CALL_COUNT`, `TAGGED_AT`, `ERROR_MESSAGE`
+- 요약: 상태, BQ/Lv1 목록, Keyword/상세 JSON, 건수, LLM 호출·재시도, 완료 시각, 오류
 - BQ 상세: `CHUNK_ID`, `BQDOMAIN_KEY`, 이름, leaf 이름, 관련도, Lv1 Key/이름
 - Keyword: `CHUNK_ID`, `BQDOMAIN_KEY`, Keyword SEQNO/이름
+- LLM 호출: 모델, 노드, 깊이, 토큰, latency, 상태, 점수, 오류
 - 배치 로그: `BATCH_ID`, `STARTED_AT`, `FINISHED_AT`, `SUMMARY_JSON`
+
+실행용 외부 설정은 `ING_DOCUMENT_CHUNKS`와 `MIP_*` 결과 테이블을 사용합니다.
+실제 스키마가 다르면 Pipeline JSON의 SELECT 결과 매핑과 `sql/`만 교체합니다.
 
 입력 SQL은 `SELECT/WITH`, 출력 SQL은 `INSERT/UPDATE/DELETE/MERGE`만 허용합니다.
 DDL과 다중 문장은 거부합니다.

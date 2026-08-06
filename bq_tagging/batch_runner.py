@@ -19,7 +19,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class TagRepository(Protocol):
-    def save_tag_response(self, response: TagResponse) -> None: ...
+    def save_tag_response(self, response: TagResponse, batch_id: str = "") -> None: ...
 
     def save_batch_log(
         self, batch_id: str, started_at: datetime, finished_at: datetime, summary: dict
@@ -29,6 +29,7 @@ class TagRepository(Protocol):
 @dataclass(slots=True)
 class BatchSummary:
     milvus_read: int = 0
+    pending: int = 0
     tagged: int = 0
     untagged: int = 0
     failed: int = 0
@@ -100,6 +101,8 @@ class BatchRunner:
                 summary.tagged += 1
             elif response.tagging_status == TaggingStatus.UNTAGGED:
                 summary.untagged += 1
+            elif response.tagging_status == TaggingStatus.PENDING:
+                summary.pending += 1
             else:
                 summary.failed += 1
             summary.oracle_saved += int(oracle_saved)
@@ -113,6 +116,7 @@ class BatchRunner:
                 extra={
                     "batch_id": batch_id,
                     "milvus_read": summary.milvus_read,
+                    "pending": summary.pending,
                     "tagged": summary.tagged,
                     "untagged": summary.untagged,
                     "failed": summary.failed,
@@ -122,7 +126,9 @@ class BatchRunner:
     async def _process(self, chunk: Chunk, batch_id: str) -> tuple[TagResponse, bool]:
         response = await self.tagger.tag(chunk)
         try:
-            await asyncio.to_thread(self.repository.save_tag_response, response)
+            await asyncio.to_thread(
+                self.repository.save_tag_response, response, batch_id=batch_id
+            )
             saved = True
         except Exception as exc:
             saved = False

@@ -17,6 +17,7 @@ from .models import (
     BQNode,
     IntermediateChoice,
     IntermediateResponse,
+    LLMAttempt,
     LLMEvaluation,
     LeafResponse,
 )
@@ -29,9 +30,17 @@ CODE_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IG
 
 
 class LLMCallError(RuntimeError):
-    def __init__(self, message: str, attempts: int):
+    def __init__(
+        self,
+        message: str,
+        attempts: int,
+        attempt_logs: tuple[LLMAttempt, ...] = (),
+        pending: bool = False,
+    ):
         super().__init__(message)
         self.attempts = attempts
+        self.attempt_logs = attempt_logs
+        self.pending = pending
 
 
 class TaggingLLM(Protocol):
@@ -64,12 +73,50 @@ class OpenAICompatibleLLM:
             )
         self._client = client
 
+    async def test_connection(self) -> None:
+        """Verify both configured model roles with small, schema-validated requests."""
+        checks = (
+            (
+                "intermediate",
+                self.settings.llm_model_intermediate,
+                'Connection test. Return only this JSON object: {"results":[]}',
+                IntermediateResponse,
+                self.settings.llm_intermediate_max_tokens,
+                self.settings.llm_intermediate_extra_body,
+            ),
+            (
+                "leaf",
+                self.settings.llm_model_leaf,
+                "Connection test. Return only this JSON object: "
+                '{"relevance_score":0.0,"target_keywords":[]}',
+                LeafResponse,
+                self.settings.llm_leaf_max_tokens,
+                self.settings.llm_leaf_extra_body,
+            ),
+        )
+        for role, model, prompt, response_model, max_tokens, extra_body in checks:
+            LOGGER.info("LLM connection test starting | role=%s | model=%s", role, model)
+            evaluation = await self._request(
+                model=model,
+                user_prompt=prompt,
+                response_model=response_model,
+                max_tokens=max_tokens,
+                extra_body=extra_body,
+            )
+            LOGGER.info(
+                "LLM connection test succeeded | role=%s | model=%s | latency_ms=%.1f",
+                role,
+                model,
+                evaluation.latency_ms,
+            )
+
     async def select_children(self, text: str, candidates: list[BQNode]) -> LLMEvaluation:
         evaluation = await self._request(
             model=self.settings.llm_model_intermediate,
             user_prompt=intermediate_prompt(_truncate(text, self.settings.max_chunk_input_tokens), candidates),
             response_model=IntermediateResponse,
             max_tokens=self.settings.llm_intermediate_max_tokens,
+            extra_body=self.settings.llm_intermediate_extra_body,
         )
         response = evaluation.value
         assert isinstance(response, IntermediateResponse)
@@ -84,6 +131,7 @@ class OpenAICompatibleLLM:
             value=IntermediateResponse(results=list(best.values())),
             attempts=evaluation.attempts,
             latency_ms=evaluation.latency_ms,
+            attempt_logs=evaluation.attempt_logs,
         )
 
     async def evaluate_leaf(self, text: str, node: BQNode) -> LLMEvaluation:
@@ -92,6 +140,7 @@ class OpenAICompatibleLLM:
             user_prompt=leaf_prompt(_truncate(text, self.settings.max_chunk_input_tokens), node),
             response_model=LeafResponse,
             max_tokens=self.settings.llm_leaf_max_tokens,
+            extra_body=self.settings.llm_leaf_extra_body,
         )
 
     async def _request(
@@ -101,13 +150,21 @@ class OpenAICompatibleLLM:
         user_prompt: str,
         response_model: type[ModelT],
         max_tokens: int,
+        extra_body: dict[str, Any],
     ) -> LLMEvaluation:
         last_error: Exception | None = None
         attempts = self.settings.llm_max_retries + 1
         total_latency_ms = 0.0
+        attempt_logs: list[LLMAttempt] = []
         for attempt in range(1, attempts + 1):
             started = perf_counter()
             try:
+                LOGGER.info(
+                    "LLM call starting | model=%s | attempt=%s | timeout_sec=%s",
+                    model,
+                    attempt,
+                    self.settings.llm_timeout_sec,
+                )
                 kwargs: dict[str, Any] = {
                     "model": model,
                     "messages": [
@@ -121,6 +178,8 @@ class OpenAICompatibleLLM:
                     kwargs["response_format"] = {"type": "json_object"}
                 if self.settings.llm_reasoning_effort:
                     kwargs["reasoning_effort"] = self.settings.llm_reasoning_effort
+                if extra_body:
+                    kwargs["extra_body"] = extra_body
                 async with self._semaphore:
                     result = await self._client.chat.completions.create(**kwargs)
                 elapsed_ms = (perf_counter() - started) * 1000
@@ -128,6 +187,14 @@ class OpenAICompatibleLLM:
                 content = result.choices[0].message.content or ""
                 parsed = parse_json_model(content, response_model)
                 usage = getattr(result, "usage", None)
+                attempt_logs.append(
+                    LLMAttempt(
+                        model=model,
+                        prompt_tokens=getattr(usage, "prompt_tokens", None),
+                        completion_tokens=getattr(usage, "completion_tokens", None),
+                        latency_ms=elapsed_ms,
+                    )
+                )
                 LOGGER.info(
                     "LLM 호출 완료 | model=%s | attempt=%s | latency_ms=%.1f | tokens=%s+%s",
                     model,
@@ -145,13 +212,25 @@ class OpenAICompatibleLLM:
                 )
                 if self.settings.log_include_llm_response:
                     LOGGER.debug("LLM response", extra={"llm_response": content})
-                return LLMEvaluation(parsed, attempts=attempt, latency_ms=total_latency_ms)
+                return LLMEvaluation(
+                    parsed,
+                    attempts=attempt,
+                    latency_ms=total_latency_ms,
+                    attempt_logs=tuple(attempt_logs),
+                )
             except Exception as exc:
                 # The broad API exception is deliberately caught here so retry policy covers
                 # transport errors from different OpenAI-compatible implementations.
                 elapsed_ms = (perf_counter() - started) * 1000
                 total_latency_ms += elapsed_ms
                 last_error = exc
+                attempt_logs.append(
+                    LLMAttempt(
+                        model=model,
+                        latency_ms=elapsed_ms,
+                        error_message=f"{type(exc).__name__}: {exc}",
+                    )
+                )
                 LOGGER.warning(
                     "LLM 호출 실패 | model=%s | attempt=%s | error=%s",
                     model,
@@ -168,7 +247,12 @@ class OpenAICompatibleLLM:
                 if attempt < attempts:
                     delay = min(8.0, 0.5 * (2 ** (attempt - 1))) + random.uniform(0.0, 0.1)
                     await asyncio.sleep(delay)
-        raise LLMCallError(f"LLM failed after {attempts} attempts: {last_error}", attempts)
+        raise LLMCallError(
+            f"LLM failed after {attempts} attempts: {last_error}",
+            attempts,
+            tuple(attempt_logs),
+            pending=_is_rate_limit_error(last_error),
+        )
 
     async def close(self) -> None:
         close = getattr(self._client, "close", None)
@@ -181,3 +265,13 @@ class OpenAICompatibleLLM:
 def _truncate(text: str, max_tokens: int) -> str:
     # Conservative token-free approximation: four characters per token.
     return text[: max_tokens * 4]
+
+
+def _is_rate_limit_error(error: Exception | None) -> bool:
+    if error is None:
+        return False
+    status_code = getattr(error, "status_code", None)
+    response = getattr(error, "response", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+    return status_code == 429 or type(error).__name__ == "RateLimitError"

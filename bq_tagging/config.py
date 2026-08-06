@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class Settings(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    pipeline_config_path: str = Field("./pipeline.example.json", alias="PIPELINE_CONFIG_PATH")
+    pipeline_config_path: str = Field("./pipeline.test.json", alias="PIPELINE_CONFIG_PATH")
 
     milvus_uri: str = Field("", alias="MILVUS_URI")
     milvus_token: str = Field("", alias="MILVUS_TOKEN")
@@ -24,12 +25,21 @@ class Settings(BaseModel):
     oracle_user: str = Field("", alias="ORACLE_USER")
     oracle_password: str = Field("", alias="ORACLE_PASSWORD")
     oracle_dsn: str = Field("", alias="ORACLE_DSN")
+    run_startup_connection_tests: bool = Field(
+        True, alias="RUN_STARTUP_CONNECTION_TESTS"
+    )
 
     openai_base_url: str = Field("", alias="OPENAI_BASE_URL")
     openai_api_key: str = Field("", alias="OPENAI_API_KEY")
     llm_model_intermediate: str = Field("", alias="LLM_MODEL_INTERMEDIATE")
     llm_model_leaf: str = Field("", alias="LLM_MODEL_LEAF")
     llm_reasoning_effort: str = Field("", alias="LLM_REASONING_EFFORT")
+    llm_intermediate_extra_body: dict[str, Any] = Field(
+        default_factory=dict, alias="LLM_INTERMEDIATE_EXTRA_BODY"
+    )
+    llm_leaf_extra_body: dict[str, Any] = Field(
+        default_factory=dict, alias="LLM_LEAF_EXTRA_BODY"
+    )
     llm_json_mode: bool = Field(True, alias="LLM_JSON_MODE")
     llm_temperature: float = Field(0.0, ge=0.0, le=2.0, alias="LLM_TEMPERATURE")
     llm_timeout_sec: float = Field(30.0, gt=0, alias="LLM_TIMEOUT_SEC")
@@ -71,6 +81,22 @@ class Settings(BaseModel):
         value = value.lower()
         if value not in {"json", "text"}:
             raise ValueError("LOG_FORMAT must be json or text")
+        return value
+
+    @field_validator(
+        "llm_intermediate_extra_body", "llm_leaf_extra_body", mode="before"
+    )
+    @classmethod
+    def parse_llm_extra_body(cls, value: Any) -> dict[str, Any]:
+        if value is None or value == "":
+            return {}
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("LLM extra body must be a valid JSON object") from exc
+        if not isinstance(value, dict):
+            raise ValueError("LLM extra body must be a JSON object")
         return value
 
     @classmethod

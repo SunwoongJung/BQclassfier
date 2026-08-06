@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "sources": {
+    "chunks": {
+      "type": "milvus",
+      "collection": "CHUNK_COLLECTION",
+      "query_filter": "",
+      "fields": {
+        "chunk_id": "chunk_id",
+        "text": "content",
+        "document_id": "doc_id",
+        "metadata": {
+          "title": "title",
+          "source": "source",
+          "published_at": "published_at"
+        }
+      }
+    },
+    "bq": {
+      "type": "oracle_sql",
+      "sql_file": "sql/select_bq.sql",
+      "binds": {
+        "active": "Y",
+        "not_deleted": "N"
+      },
+      "columns": {
+        "key": "BQ_KEY",
+        "parent_key": "PARENT_BQ_KEY",
+        "name": "BQ_NAME",
+        "keyword_seqno": "KEYWORD_SEQNO",
+        "keyword_name": "KEYWORD_NAME"
+      }
+    }
+  },
+  "output": {
+    "type": "oracle_sql",
+    "chunk_operations": [
+      {"name": "delete_previous_keywords", "sql_file": "sql/delete_target_keywords.sql", "row_source": "response"},
+      {"name": "delete_previous_bq_details", "sql_file": "sql/delete_bq_tags.sql", "row_source": "response"},
+      {"name": "insert_bq_details", "sql_file": "sql/insert_bq_tag.sql", "row_source": "bq_details"},
+      {"name": "insert_target_keywords", "sql_file": "sql/insert_target_keyword.sql", "row_source": "target_keywords"},
+      {
+        "name": "upsert_tag_summary",
+        "sql_file": "sql/merge_tag_summary.sql",
+        "row_source": "response",
+        "binds": {"reg_id": "SYSTEM", "chg_id": "SYSTEM"}
+      },
+      {"name": "insert_llm_call_logs", "sql_file": "sql/insert_llm_call_log.sql", "row_source": "llm_calls"}
+    ],
+    "batch_operations": []
+  }
+}

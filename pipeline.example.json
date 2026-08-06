@@ -2,17 +2,17 @@
   "version": 1,
   "sources": {
     "chunks": {
-      "type": "milvus",
-      "collection": "CHUNK_COLLECTION",
-      "query_filter": "",
-      "fields": {
-        "chunk_id": "chunk_id",
-        "text": "content",
-        "document_id": "doc_id",
+      "type": "oracle_sql",
+      "sql_file": "sql/select_chunks.sql",
+      "binds": {},
+      "chunk_id_bind": "chunk_id",
+      "limit_bind": "limit",
+      "columns": {
+        "chunk_id": "CHUNK_ID",
+        "text": "CHUNK_TEXT",
+        "document_id": "DOC_ID",
         "metadata": {
-          "title": "title",
-          "source": "source",
-          "published_at": "published_at"
+          "source_type": "SOURCE_TYPE"
         }
       }
     },
@@ -28,11 +28,7 @@
         "parent_key": "PARENT_BQ_KEY",
         "name": "BQ_NAME",
         "keyword_seqno": "KEYWORD_SEQNO",
-        "keyword_name": "KEYWORD_NAME",
-        "business_query": "BUSINESS_QUERY",
-        "description": "BQ_DESCRIPTION",
-        "include_criteria": "INCLUDE_CRITERIA",
-        "exclude_criteria": "EXCLUDE_CRITERIA"
+        "keyword_name": "KEYWORD_NAME"
       }
     }
   },
@@ -62,15 +58,18 @@
       {
         "name": "upsert_tag_summary",
         "sql_file": "sql/merge_tag_summary.sql",
-        "row_source": "response"
+        "row_source": "response",
+        "binds": {
+          "reg_id": "SYSTEM",
+          "chg_id": "SYSTEM"
+        }
+      },
+      {
+        "name": "insert_llm_call_logs",
+        "sql_file": "sql/insert_llm_call_log.sql",
+        "row_source": "llm_calls"
       }
     ],
-    "batch_operations": [
-      {
-        "name": "insert_batch_log",
-        "sql_file": "sql/insert_batch_log.sql",
-        "row_source": "batch_summary"
-      }
-    ]
+    "batch_operations": []
   }
 }

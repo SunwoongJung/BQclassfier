@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_DOWN
+from time import perf_counter
 from typing import Any
 
 from .config import Settings
@@ -15,6 +18,9 @@ from .pipeline_config import (
     PipelineConfig,
     bind_names,
 )
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class OracleRepository:
@@ -42,13 +48,23 @@ class OracleRepository:
             )
         self._pool = pool
 
+    def test_connection(self) -> float:
+        """Acquire a pooled connection and ping Oracle, returning elapsed milliseconds."""
+        started = perf_counter()
+        with self._pool.acquire() as connection:
+            connection.ping()
+        return (perf_counter() - started) * 1000
+
     def load_bq_domains(self) -> list[BQDomain]:
         source = self.pipeline.sources.bq
         sql = self.pipeline.read_select_sql(source.sql_file)
         domains: dict[str, dict[str, Any]] = {}
+        LOGGER.info("Oracle BQ query starting | sql_file=%s", source.sql_file)
         with self._pool.acquire() as connection:
+            LOGGER.info("Oracle connection acquired | operation=load_bq_domains")
             with connection.cursor() as cursor:
                 cursor.execute(sql, **_bind_values(sql, source.binds))
+                LOGGER.info("Oracle BQ query executed; reading rows")
                 for raw_row in cursor:
                     row = _row_dict(cursor, raw_row)
                     key = str(_mapped(row, source.columns.key, required=True))
@@ -78,7 +94,7 @@ class OracleRepository:
                         current["keywords"][identity] = TargetKeyword(
                             seqno=identity[0], name=identity[1]
                         )
-        return [
+        result = [
             BQDomain(
                 key=key,
                 parent_key=value["parent_key"],
@@ -91,6 +107,8 @@ class OracleRepository:
             )
             for key, value in domains.items()
         ]
+        LOGGER.info("Oracle BQ query completed | domain_count=%s", len(result))
+        return result
 
     def iter_chunks(
         self, *, limit: int | None = None, chunk_id: str | None = None
@@ -107,10 +125,18 @@ class OracleRepository:
         if source.limit_bind:
             values[source.limit_bind] = limit
         emitted = 0
+        LOGGER.info(
+            "Oracle chunk query starting | sql_file=%s | limit=%s | chunk_id=%s",
+            source.sql_file,
+            limit,
+            chunk_id,
+        )
         with self._pool.acquire() as connection:
+            LOGGER.info("Oracle connection acquired | operation=iter_chunks")
             with connection.cursor() as cursor:
                 cursor.arraysize = self.settings.chunk_read_batch_size
                 cursor.execute(sql, **_bind_values(sql, values))
+                LOGGER.info("Oracle chunk query executed; reading rows")
                 for raw_row in cursor:
                     row = _row_dict(cursor, raw_row)
                     current_chunk_id = str(
@@ -122,7 +148,7 @@ class OracleRepository:
                         break
                     yield Chunk(
                         chunk_id=current_chunk_id,
-                        text=str(_mapped(row, source.columns.text, required=True) or ""),
+                        text=_optional_text(row, source.columns.text, required=True) or "",
                         doc_id=_optional_text(row, source.columns.document_id),
                         metadata={
                             logical_name: _mapped(row, result_column)
@@ -131,10 +157,12 @@ class OracleRepository:
                         },
                     )
                     emitted += 1
+        LOGGER.info("Oracle chunk query completed | chunk_count=%s", emitted)
 
-    def save_tag_response(self, response: TagResponse) -> None:
-        rows_by_source = _tag_rows(response)
+    def save_tag_response(self, response: TagResponse, batch_id: str = "") -> None:
+        rows_by_source = _tag_rows(response, batch_id=batch_id)
         operations = self.pipeline.output.chunk_operations
+        LOGGER.info("Oracle tag save starting | chunk_id=%s", response.chunk_id)
         with self._pool.acquire() as connection:
             try:
                 with connection.cursor() as cursor:
@@ -144,6 +172,7 @@ class OracleRepository:
             except Exception:
                 connection.rollback()
                 raise
+        LOGGER.info("Oracle tag save completed | chunk_id=%s", response.chunk_id)
 
     def save_batch_log(
         self, batch_id: str, started_at: datetime, finished_at: datetime, summary: dict[str, Any]
@@ -159,6 +188,7 @@ class OracleRepository:
         operations = self.pipeline.output.batch_operations
         if not operations:
             return
+        LOGGER.info("Oracle batch summary save starting | batch_id=%s", batch_id)
         with self._pool.acquire() as connection:
             try:
                 with connection.cursor() as cursor:
@@ -168,6 +198,7 @@ class OracleRepository:
             except Exception:
                 connection.rollback()
                 raise
+        LOGGER.info("Oracle batch summary save completed | batch_id=%s", batch_id)
 
     def _execute_operation(
         self,
@@ -180,7 +211,7 @@ class OracleRepository:
         if not source_rows:
             return
         rows = [_merge_and_bind(sql, row, operation.binds) for row in source_rows]
-        if operation.row_source in {"bq_details", "target_keywords"}:
+        if operation.row_source in {"bq_details", "target_keywords", "llm_calls"}:
             cursor.executemany(sql, rows)
         else:
             cursor.execute(sql, **rows[0])
@@ -189,13 +220,21 @@ class OracleRepository:
         self._pool.close()
 
 
-def _tag_rows(response: TagResponse) -> dict[str, list[dict[str, Any]]]:
+def _tag_rows(
+    response: TagResponse, *, batch_id: str = ""
+) -> dict[str, list[dict[str, Any]]]:
+    detail_payload = [item.model_dump(mode="json") for item in response.bq_tag_details]
     response_row = {
         "chunk_id": response.chunk_id,
         "status": str(response.tagging_status),
+        "bqdomain_keys_csv": ",".join(response.bqdomain_keys),
         "bqdomain_keys_json": json.dumps(response.bqdomain_keys, ensure_ascii=False),
+        "lv1_bqdomain_keys_csv": ",".join(response.lv1_bqdomain_keys),
         "lv1_bqdomain_keys_json": json.dumps(response.lv1_bqdomain_keys, ensure_ascii=False),
         "target_keywords_json": json.dumps(response.target_keywords, ensure_ascii=False),
+        "bq_tag_details_json": json.dumps(detail_payload, ensure_ascii=False),
+        "bq_count": len(response.bqdomain_keys),
+        "keyword_count": len(response.target_keywords),
         "llm_call_count": response.llm_call_count,
         "tagged_at": response.tagged_at,
         "error": response.error,
@@ -227,16 +266,30 @@ def _tag_rows(response: TagResponse) -> dict[str, list[dict[str, Any]]]:
         for detail in response.bq_tag_details
         for keyword in detail.target_keywords
     ]
+    llm_call_rows = [
+        {
+            "batch_id": batch_id,
+            "chunk_id": response.chunk_id,
+            **item.model_dump(),
+            "latency_ms": _round_midpoint_toward_zero(item.latency_ms),
+        }
+        for item in response.llm_call_logs
+    ]
     return {
         "response": [response_row],
         "bq_details": detail_rows,
         "target_keywords": keyword_rows,
+        "llm_calls": llm_call_rows,
     }
 
 
 def _row_dict(cursor: Any, row: Any) -> dict[str, Any]:
     columns = [str(item[0]).upper() for item in cursor.description]
     return dict(zip(columns, row, strict=True))
+
+
+def _round_midpoint_toward_zero(value: float) -> int:
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_DOWN))
 
 
 def _mapped(row: dict[str, Any], result_column: str | None, required: bool = False) -> Any:
@@ -250,8 +303,10 @@ def _mapped(row: dict[str, Any], result_column: str | None, required: bool = Fal
     return row[key]
 
 
-def _optional_text(row: dict[str, Any], result_column: str | None) -> str | None:
-    value = _mapped(row, result_column)
+def _optional_text(
+    row: dict[str, Any], result_column: str | None, required: bool = False
+) -> str | None:
+    value = _mapped(row, result_column, required=required)
     if value is None:
         return None
     reader = getattr(value, "read", None)

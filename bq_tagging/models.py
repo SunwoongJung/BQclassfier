@@ -80,13 +80,24 @@ class LeafResponse(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
+class LLMAttempt:
+    model: str = ""
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    latency_ms: float = 0.0
+    error_message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class LLMEvaluation:
     value: IntermediateResponse | LeafResponse
     attempts: int = 1
     latency_ms: float = 0.0
+    attempt_logs: tuple[LLMAttempt, ...] = ()
 
 
 class TaggingStatus(StrEnum):
+    PENDING = "PENDING"
     TAGGED = "TAGGED"
     UNTAGGED = "UNTAGGED"
     FAILED = "FAILED"
@@ -100,6 +111,19 @@ class BQTagDetail(BaseModel):
     lv1_bqdomain_key: str
     lv1_bqdomain_nm: str
     target_keywords: list[KeywordSelection] = Field(default_factory=list)
+
+
+class LLMCallLog(BaseModel):
+    node_bqdomain_key: str | None = None
+    node_depth: int = Field(ge=1)
+    node_type: str
+    llm_model: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    latency_ms: float = Field(ge=0.0)
+    result_status: str
+    relevance_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    error_message: str | None = None
 
 
 class TagResponse(BaseModel):
@@ -116,3 +140,4 @@ class TagResponse(BaseModel):
     error: str | None = None
     llm_latency_ms: float = Field(default=0.0, exclude=True)
     retry_count: int = Field(default=0, exclude=True)
+    llm_call_logs: list[LLMCallLog] = Field(default_factory=list, exclude=True)

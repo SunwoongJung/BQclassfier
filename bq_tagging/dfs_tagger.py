@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .bq_tree import BQTree
 from .config import Settings
@@ -15,6 +15,8 @@ from .models import (
     Chunk,
     IntermediateResponse,
     KeywordSelection,
+    LLMCallLog,
+    LLMEvaluation,
     LeafResponse,
     TagResponse,
     TaggingStatus,
@@ -29,11 +31,65 @@ class _CallMetrics:
     calls: int = 0
     latency_ms: float = 0.0
     retries: int = 0
+    logs: list[LLMCallLog] = field(default_factory=list)
 
     def add(self, attempts: int, latency_ms: float = 0.0) -> None:
         self.calls += attempts
         self.latency_ms += latency_ms
         self.retries += max(0, attempts - 1)
+
+    def add_evaluation(
+        self,
+        evaluation: LLMEvaluation,
+        *,
+        node_bqdomain_key: str | None,
+        node_depth: int,
+        node_type: str,
+        result_status: str,
+        relevance_score: float | None,
+    ) -> None:
+        self.add(evaluation.attempts, evaluation.latency_ms)
+        for attempt in evaluation.attempt_logs:
+            self.logs.append(
+                LLMCallLog(
+                    node_bqdomain_key=node_bqdomain_key,
+                    node_depth=node_depth,
+                    node_type=node_type,
+                    llm_model=attempt.model,
+                    prompt_tokens=attempt.prompt_tokens,
+                    completion_tokens=attempt.completion_tokens,
+                    latency_ms=attempt.latency_ms,
+                    result_status="RETRIED" if attempt.error_message else result_status,
+                    relevance_score=None if attempt.error_message else relevance_score,
+                    error_message=attempt.error_message,
+                )
+            )
+
+    def add_error(
+        self,
+        error: LLMCallError,
+        *,
+        node_bqdomain_key: str | None,
+        node_depth: int,
+        node_type: str,
+    ) -> None:
+        latency_ms = sum(item.latency_ms for item in error.attempt_logs)
+        self.add(error.attempts, latency_ms)
+        last_index = len(error.attempt_logs) - 1
+        for index, attempt in enumerate(error.attempt_logs):
+            self.logs.append(
+                LLMCallLog(
+                    node_bqdomain_key=node_bqdomain_key,
+                    node_depth=node_depth,
+                    node_type=node_type,
+                    llm_model=attempt.model,
+                    prompt_tokens=attempt.prompt_tokens,
+                    completion_tokens=attempt.completion_tokens,
+                    latency_ms=attempt.latency_ms,
+                    result_status="FAILED" if index == last_index else "RETRIED",
+                    error_message=attempt.error_message,
+                )
+            )
 
 
 class DfsTagger:
@@ -79,7 +135,6 @@ class DfsTagger:
             )
             return response
         except LLMCallError as exc:
-            metrics.add(exc.attempts)
             return self._failed(chunk.chunk_id, metrics, exc)
         except Exception as exc:
             LOGGER.exception("Chunk tagging failed", extra={"chunk_id": chunk.chunk_id})
@@ -95,8 +150,16 @@ class DfsTagger:
     ) -> list[BQTagDetail]:
         if not candidates:
             return []
-        evaluation = await self.llm.select_children(text, candidates)
-        metrics.add(evaluation.attempts, evaluation.latency_ms)
+        try:
+            evaluation = await self.llm.select_children(text, candidates)
+        except LLMCallError as exc:
+            metrics.add_error(
+                exc,
+                node_bqdomain_key=parent_key,
+                node_depth=candidates[0].depth,
+                node_type="INTERMEDIATE",
+            )
+            raise
         response = evaluation.value
         if not isinstance(response, IntermediateResponse):
             raise TypeError("intermediate LLM call returned the wrong response type")
@@ -112,6 +175,14 @@ class DfsTagger:
         for key, score in best_scores.items():
             if score >= self.settings.intermediate_threshold:
                 selected.append((by_key[key], score))
+        metrics.add_evaluation(
+            evaluation,
+            node_bqdomain_key=parent_key,
+            node_depth=candidates[0].depth,
+            node_type="INTERMEDIATE",
+            result_status="TAGGED" if selected else "PRUNED",
+            relevance_score=max(best_scores.values(), default=None),
+        )
         LOGGER.info(
             "DFS 판정 | chunk=%s | depth=%s | parent=%s | candidates=%s | selected=%s | scores=%s | pruned=%s",
             chunk_id,
@@ -145,9 +216,12 @@ class DfsTagger:
         )
         errors = [branch for branch in branches if isinstance(branch, Exception)]
         if errors:
-            for error in errors:
-                if isinstance(error, LLMCallError):
-                    metrics.add(error.attempts)
+            if all(isinstance(error, LLMCallError) and error.pending for error in errors):
+                raise LLMCallError(
+                    f"{len(errors)} DFS branch(es) rate limited",
+                    attempts=0,
+                    pending=True,
+                )
             raise RuntimeError(
                 f"{len(errors)} DFS branch(es) failed: {errors[0]}"
             ) from errors[0]
@@ -156,12 +230,28 @@ class DfsTagger:
     async def _evaluate_leaf(
         self, text: str, node: BQNode, metrics: _CallMetrics, chunk_id: str
     ) -> BQTagDetail | None:
-        evaluation = await self.llm.evaluate_leaf(text, node)
-        metrics.add(evaluation.attempts, evaluation.latency_ms)
+        try:
+            evaluation = await self.llm.evaluate_leaf(text, node)
+        except LLMCallError as exc:
+            metrics.add_error(
+                exc,
+                node_bqdomain_key=node.key,
+                node_depth=node.depth,
+                node_type="LEAF",
+            )
+            raise
         response = evaluation.value
         if not isinstance(response, LeafResponse):
             raise TypeError("leaf LLM call returned the wrong response type")
         if response.relevance_score < self.settings.leaf_threshold:
+            metrics.add_evaluation(
+                evaluation,
+                node_bqdomain_key=node.key,
+                node_depth=node.depth,
+                node_type="LEAF",
+                result_status="PRUNED",
+                relevance_score=response.relevance_score,
+            )
             LOGGER.info(
                 "최종 판정 | chunk=%s | bq=%s | score=%.3f | accepted=false",
                 chunk_id,
@@ -189,6 +279,14 @@ class DfsTagger:
             lv1_bqdomain_key=node.lv1_key,
             lv1_bqdomain_nm=node.lv1_name,
             target_keywords=selected,
+        )
+        metrics.add_evaluation(
+            evaluation,
+            node_bqdomain_key=node.key,
+            node_depth=node.depth,
+            node_type="LEAF",
+            result_status="TAGGED",
+            relevance_score=response.relevance_score,
         )
         LOGGER.info(
             "최종 판정 | chunk=%s | bq=%s | score=%.3f | keywords=%s | accepted=true",
@@ -236,15 +334,22 @@ class DfsTagger:
             llm_call_count=metrics.calls,
             llm_latency_ms=metrics.latency_ms,
             retry_count=metrics.retries,
+            llm_call_logs=list(metrics.logs),
         )
 
     @staticmethod
     def _failed(chunk_id: str, metrics: _CallMetrics, exc: Exception) -> TagResponse:
+        status = (
+            TaggingStatus.PENDING
+            if isinstance(exc, LLMCallError) and exc.pending
+            else TaggingStatus.FAILED
+        )
         return TagResponse(
             chunk_id=chunk_id,
-            tagging_status=TaggingStatus.FAILED,
+            tagging_status=status,
             llm_call_count=metrics.calls,
             llm_latency_ms=metrics.latency_ms,
             retry_count=metrics.retries,
             error=f"{type(exc).__name__}: {exc}",
+            llm_call_logs=list(metrics.logs),
         )

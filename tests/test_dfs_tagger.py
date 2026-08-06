@@ -12,6 +12,7 @@ from bq_tagging.models import (
     IntermediateChoice,
     IntermediateResponse,
     KeywordSelection,
+    LLMAttempt,
     LLMEvaluation,
     LeafResponse,
     TargetKeyword,
@@ -31,10 +32,16 @@ class FakeLLM:
             IntermediateChoice(bqdomain_key=key, relevance_score=score)
             for key, score in self.selections.get(keys, {}).items()
         ]
-        return LLMEvaluation(IntermediateResponse(results=results))
+        return LLMEvaluation(
+            IntermediateResponse(results=results),
+            attempt_logs=(LLMAttempt(model="intermediate", latency_ms=1.0),),
+        )
 
     async def evaluate_leaf(self, text, node):
-        return LLMEvaluation(self.leaves[node.key])
+        return LLMEvaluation(
+            self.leaves[node.key],
+            attempt_logs=(LLMAttempt(model="leaf", latency_ms=1.0),),
+        )
 
 
 def make_tree():
@@ -77,9 +84,13 @@ class DfsTaggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.bqdomain_keys, ["A1", "B"])
         self.assertEqual(response.lv1_bqdomain_keys, ["R"])
         self.assertEqual(response.target_keywords, ["Allowed"])
+        self.assertEqual(response.bq_tag_details[0].bqdomain_nm, "Leaf A1")
+        self.assertEqual(response.bq_tag_details[0].leaf_entity_nm, "Leaf A1")
         self.assertIn(("A1",), llm.candidate_calls)
         self.assertNotIn(("A",), llm.candidate_calls)
         self.assertEqual(response.llm_call_count, 5)
+        self.assertEqual(len(response.llm_call_logs), 5)
+        self.assertEqual(response.llm_call_logs[-1].node_type, "LEAF")
         final_path_logs = [
             line for line in captured.output if "최종 선택 경로" in line
         ]
@@ -172,6 +183,17 @@ class DfsTaggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.tagging_status, "FAILED")
         self.assertEqual(response.llm_call_count, 3)
         self.assertIn("bad JSON", response.error or "")
+
+    async def test_exhausted_rate_limit_remains_pending(self) -> None:
+        class RateLimitedLLM(FakeLLM):
+            async def select_children(self, text, candidates):
+                raise LLMCallError("rate limited", attempts=3, pending=True)
+
+        response = await DfsTagger(
+            make_tree(), RateLimitedLLM({}, {}), Settings(min_chunk_text_length=1)
+        ).tag(Chunk("C1", "valid text"))
+        self.assertEqual(response.tagging_status, "PENDING")
+        self.assertEqual(response.llm_call_count, 3)
 
 
 if __name__ == "__main__":

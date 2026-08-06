@@ -3,18 +3,16 @@
   "sources": {
     "chunks": {
       "type": "oracle_sql",
-      "sql_file": "sql/select_chunks.example.sql",
+      "sql_file": "sql/select_chunks.sql",
       "binds": {},
       "chunk_id_bind": "chunk_id",
       "limit_bind": "limit",
       "columns": {
         "chunk_id": "CHUNK_ID",
         "text": "CHUNK_TEXT",
-        "document_id": "DOCUMENT_ID",
+        "document_id": "DOC_ID",
         "metadata": {
-          "title": "TITLE",
-          "source": "SOURCE_NAME",
-          "published_at": "PUBLISHED_AT"
+          "source_type": "SOURCE_TYPE"
         }
       }
     },
@@ -30,11 +28,7 @@
         "parent_key": "PARENT_BQ_KEY",
         "name": "BQ_NAME",
         "keyword_seqno": "KEYWORD_SEQNO",
-        "keyword_name": "KEYWORD_NAME",
-        "business_query": "BUSINESS_QUERY",
-        "description": "BQ_DESCRIPTION",
-        "include_criteria": "INCLUDE_CRITERIA",
-        "exclude_criteria": "EXCLUDE_CRITERIA"
+        "keyword_name": "KEYWORD_NAME"
       }
     }
   },
@@ -45,10 +39,14 @@
       {"name": "delete_previous_bq_details", "sql_file": "sql/delete_bq_tags.sql", "row_source": "response"},
       {"name": "insert_bq_details", "sql_file": "sql/insert_bq_tag.sql", "row_source": "bq_details"},
       {"name": "insert_target_keywords", "sql_file": "sql/insert_target_keyword.sql", "row_source": "target_keywords"},
-      {"name": "upsert_tag_summary", "sql_file": "sql/merge_tag_summary.sql", "row_source": "response"}
+      {
+        "name": "upsert_tag_summary",
+        "sql_file": "sql/merge_tag_summary.sql",
+        "row_source": "response",
+        "binds": {"reg_id": "SYSTEM", "chg_id": "SYSTEM"}
+      },
+      {"name": "insert_llm_call_logs", "sql_file": "sql/insert_llm_call_log.sql", "row_source": "llm_calls"}
     ],
-    "batch_operations": [
-      {"name": "insert_batch_log", "sql_file": "sql/insert_batch_log.sql", "row_source": "batch_summary"}
-    ]
+    "batch_operations": []
   }
 }

@@ -35,7 +35,10 @@ class MilvusReaderTests(unittest.TestCase):
     def test_reads_only_configured_scalar_fields(self) -> None:
         client = FakeMilvusClient()
         settings = Settings()
-        chunks = list(MilvusReader(settings, client=client).iter_chunks(chunk_id="1"))
+        pipeline = PipelineConfig.load("pipeline.milvus.example.json")
+        chunks = list(
+            MilvusReader(settings, pipeline=pipeline, client=client).iter_chunks(chunk_id="1")
+        )
         self.assertEqual(chunks[0].chunk_id, "1")
         self.assertEqual(
             client.kwargs["output_fields"],
@@ -46,7 +49,9 @@ class MilvusReaderTests(unittest.TestCase):
         self.assertTrue(client.iterator.closed)
 
     def test_custom_collection_and_field_mapping_is_used(self) -> None:
-        data = json.loads(Path("pipeline.example.json").read_text(encoding="utf-8"))
+        data = json.loads(
+            Path("pipeline.milvus.example.json").read_text(encoding="utf-8")
+        )
         data["sources"]["chunks"] = {
             "type": "milvus",
             "collection": "CUSTOM_CHUNKS",

@@ -25,6 +25,19 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.milvus_uri, "from_process")
         self.assertEqual(settings.max_dfs_depth, 4)
 
+    def test_llm_extra_body_is_loaded_from_json_env_value(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.write_text(
+                'LLM_INTERMEDIATE_EXTRA_BODY={"chat_template_kwargs":{"enable_thinking":false}}\n',
+                encoding="utf-8",
+            )
+            settings = Settings.load(path)
+        self.assertEqual(
+            settings.llm_intermediate_extra_body,
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        )
+
     def test_runtime_validation_lists_missing_values(self) -> None:
         with self.assertRaisesRegex(ValueError, "MILVUS_URI"):
             Settings(

@@ -177,8 +177,19 @@ DFS 판정 | depth=... | parent=... | candidates=... | selected=... | scores=...
 
 ## 현재 검증 상태와 남은 작업
 
-현재 단위 테스트 결과는 `33 passed`다. 단위 테스트는 Oracle, Milvus, LLM을 Fake로
+현재 단위 테스트 결과는 `38 passed`다. 단위 테스트는 Oracle, Milvus, LLM을 Fake로
 대체하므로 접속정보 없이 실행된다.
+
+2026-08-06에는 루트의 `BQ_Tagging_Dev_Spec_2.docx`를 기준으로 외부 DB 계약을 다시
+정비했다. 기본 Pipeline은 Oracle `ING_DOCUMENT_CHUNKS` 입력 예시를 사용하고, Milvus
+입력은 `pipeline.milvus.example.json`으로 분리했다. Word의 `MIP_*` 결과 DML과 LLM 호출
+단위 `llm_calls` row source를 추가했으며, 테이블명·컬럼명·SELECT/DML은 계속 Pipeline
+JSON과 `sql/` 밖에만 둔다. 제공된 스키마 기준 실행 구성은 `pipeline.test.json`이며,
+다른 환경에서는 외부 파일만 운영본으로 복사해 조정한다.
+`table_schema.txt`의 입력 스키마를 확인했으며 기본 Oracle 청크 SELECT는 상태 필터 없이
+전건을 조회한다(`--chunk-id`, `--limit`만 선택 적용). `LATENCY_MS`는 정수로 저장하고
+정확한 중간값은 0 방향으로 반올림한다. Rate Limit 재시도 소진 시 청크 상태는 Word의
+정책대로 `PENDING`으로 저장한다.
 
 아직 확인하지 못한 항목:
 

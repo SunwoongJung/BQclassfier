@@ -14,17 +14,23 @@ from bq_tagging.pipeline_config import PipelineConfig, bind_names
 
 class PipelineConfigTests(unittest.TestCase):
     def test_loads_external_select_and_dml(self) -> None:
-        pipeline = PipelineConfig.load("pipeline.example.json")
+        pipeline = PipelineConfig.load("pipeline.test.json")
+        chunk_sql = pipeline.read_select_sql(pipeline.sources.chunks.sql_file)
         select_sql = pipeline.read_select_sql(pipeline.sources.bq.sql_file)
         dml_sql = pipeline.read_dml_sql(
             pipeline.output.chunk_operations[0].sql_file
         )
+        self.assertIn("FROM ING_DOCUMENT_CHUNKS", chunk_sql)
+        self.assertIn("FROM PRTL_BQDOMAIN", select_sql)
+        self.assertIn("PRTL_BQDOMAIN_KEYWORD_MAPP", select_sql)
         self.assertTrue(select_sql.startswith("SELECT"))
         self.assertTrue(dml_sql.startswith("DELETE"))
         self.assertEqual(bind_names(select_sql), {"active", "not_deleted"})
 
     def test_rejects_ddl_and_multiple_statements(self) -> None:
-        data = json.loads(Path("pipeline.example.json").read_text(encoding="utf-8"))
+        data = json.loads(
+            Path("pipeline.milvus.example.json").read_text(encoding="utf-8")
+        )
         data["sources"]["bq"]["sql_file"] = "select.sql"
         data["output"]["chunk_operations"] = [
             {"name": "bad", "sql_file": "bad.sql", "row_source": "response"}
@@ -45,7 +51,9 @@ class PipelineConfigTests(unittest.TestCase):
                 PipelineConfig.load(config_path)
 
     def test_rejects_unsafe_milvus_identifier(self) -> None:
-        data = json.loads(Path("pipeline.example.json").read_text(encoding="utf-8"))
+        data = json.loads(
+            Path("pipeline.milvus.example.json").read_text(encoding="utf-8")
+        )
         data["sources"]["chunks"]["collection"] = "X; DROP TABLE Y"
         with self.assertRaises(ValidationError):
             PipelineConfig.model_validate(data)

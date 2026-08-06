@@ -6,8 +6,14 @@ import unittest
 from pathlib import Path
 
 from bq_tagging.config import Settings
-from bq_tagging.models import BQTagDetail, KeywordSelection, TagResponse, TaggingStatus
-from bq_tagging.oracle_repository import OracleRepository
+from bq_tagging.models import (
+    BQTagDetail,
+    KeywordSelection,
+    LLMCallLog,
+    TagResponse,
+    TaggingStatus,
+)
+from bq_tagging.oracle_repository import OracleRepository, _round_midpoint_toward_zero
 from bq_tagging.pipeline_config import PipelineConfig
 
 
@@ -15,10 +21,6 @@ BQ_COLUMNS = [
     "BQ_KEY",
     "PARENT_BQ_KEY",
     "BQ_NAME",
-    "BUSINESS_QUERY",
-    "BQ_DESCRIPTION",
-    "INCLUDE_CRITERIA",
-    "EXCLUDE_CRITERIA",
     "KEYWORD_SEQNO",
     "KEYWORD_NAME",
 ]
@@ -46,17 +48,15 @@ class FakeCursor:
         if "FROM PRTL_BQDOMAIN D" in normalized:
             self.rows = self.bq_rows
             self.description = [(name,) for name in BQ_COLUMNS]
-        elif "FROM MIP_CHUNK_SOURCE C" in normalized:
+        elif "FROM ING_DOCUMENT_CHUNKS C" in normalized:
             self.rows = self.chunk_rows
             self.description = [
                 (name,)
                 for name in (
                     "CHUNK_ID",
+                    "DOC_ID",
+                    "SOURCE_TYPE",
                     "CHUNK_TEXT",
-                    "DOCUMENT_ID",
-                    "TITLE",
-                    "SOURCE_NAME",
-                    "PUBLISHED_AT",
                 )
             ]
         else:
@@ -70,11 +70,20 @@ class FakeCursor:
         return iter(self.rows)
 
 
+class FakeLob:
+    def __init__(self, value: str):
+        self.value = value
+
+    def read(self):
+        return self.value
+
+
 class FakeConnection:
     def __init__(self, cursor):
         self._cursor = cursor
         self.commits = 0
         self.rollbacks = 0
+        self.pings = 0
 
     def __enter__(self):
         return self
@@ -91,6 +100,9 @@ class FakeConnection:
     def rollback(self):
         self.rollbacks += 1
 
+    def ping(self):
+        self.pings += 1
+
 
 class FakePool:
     def __init__(self, cursor):
@@ -100,8 +112,8 @@ class FakePool:
         return self.connection
 
 
-def bq_row(key, parent, name, seqno=None, keyword=None, query=""):
-    return (key, parent, name, query, "description", '["include"]', '["exclude"]', seqno, keyword)
+def bq_row(key, parent, name, seqno=None, keyword=None):
+    return (key, parent, name, seqno, keyword)
 
 
 def tag_response() -> TagResponse:
@@ -122,21 +134,44 @@ def tag_response() -> TagResponse:
                 target_keywords=[KeywordSelection(seqno=10, name="Yield")],
             )
         ],
+        llm_call_logs=[
+            LLMCallLog(
+                node_bqdomain_key="L",
+                node_depth=2,
+                node_type="LEAF",
+                llm_model="model",
+                prompt_tokens=10,
+                completion_tokens=5,
+                latency_ms=12.5,
+                result_status="TAGGED",
+                relevance_score=0.9,
+            )
+        ],
     )
 
 
 class OracleRepositoryTests(unittest.TestCase):
+    def test_connection_pings_acquired_connection(self) -> None:
+        pool = FakePool(FakeCursor())
+        latency_ms = OracleRepository(Settings(), pool=pool).test_connection()
+        self.assertEqual(pool.connection.pings, 1)
+        self.assertGreaterEqual(latency_ms, 0.0)
+
+    def test_latency_rounds_to_nearest_with_midpoint_toward_zero(self) -> None:
+        self.assertEqual(_round_midpoint_toward_zero(12.4), 12)
+        self.assertEqual(_round_midpoint_toward_zero(12.5), 12)
+        self.assertEqual(_round_midpoint_toward_zero(12.6), 13)
+
     def test_loads_bq_from_external_select_mapping(self) -> None:
         cursor = FakeCursor(
             bq_rows=[
                 bq_row("R", None, "Root"),
-                bq_row("L", "R", "Leaf", 10, "Yield", "What affects yield?"),
+                bq_row("L", "R", "Leaf", 10, "Yield"),
             ]
         )
         domains = OracleRepository(Settings(), pool=FakePool(cursor)).load_bq_domains()
         by_key = {domain.key: domain for domain in domains}
         self.assertEqual(by_key["L"].keywords[0].name, "Yield")
-        self.assertEqual(by_key["L"].business_query, "What affects yield?")
         select_sql = cursor.executed[0][0]
         self.assertIn("SELECT d.BQDOMAIN_KEY AS BQ_KEY", select_sql)
         self.assertEqual(cursor.executed[0][1], {"active": "Y", "not_deleted": "N"})
@@ -160,10 +195,16 @@ class OracleRepositoryTests(unittest.TestCase):
         self.assertIn("MERGE INTO MIP_CHUNK_TAG_SUMMARY", sql_text)
         self.assertEqual(pool.connection.commits, 1)
         self.assertEqual(pool.connection.rollbacks, 0)
-        self.assertEqual(len(cursor.executed_many), 2)
+        self.assertEqual(len(cursor.executed_many), 3)
+        log_sql, log_rows = cursor.executed_many[-1]
+        self.assertIn("INSERT INTO MIP_BQ_TAGGING_LOG", log_sql)
+        self.assertEqual(log_rows[0]["batch_id"], "")
+        self.assertEqual(log_rows[0]["latency_ms"], 12)
 
     def test_output_operation_can_be_replaced_with_update(self) -> None:
-        data = json.loads(Path("pipeline.example.json").read_text(encoding="utf-8"))
+        data = json.loads(
+            Path("pipeline.milvus.example.json").read_text(encoding="utf-8")
+        )
         data["output"] = {
             "type": "oracle_sql",
             "chunk_operations": [
@@ -194,13 +235,14 @@ class OracleRepositoryTests(unittest.TestCase):
     def test_oracle_chunk_select_uses_external_query_and_mapping(self) -> None:
         pipeline = PipelineConfig.load("pipeline.oracle-chunks.example.json")
         cursor = FakeCursor(
-            chunk_rows=[("C1", "raw text", "D1", "title", "news", None)]
+            chunk_rows=[("C1", "D1", "news", FakeLob("raw text"))]
         )
         repository = OracleRepository(Settings(), pipeline=pipeline, pool=FakePool(cursor))
         chunks = list(repository.iter_chunks(limit=1, chunk_id="C1"))
         self.assertEqual(chunks[0].text, "raw text")
-        self.assertEqual(chunks[0].metadata["source"], "news")
+        self.assertEqual(chunks[0].metadata["source_type"], "news")
         self.assertEqual(cursor.executed[0][1], {"chunk_id": "C1", "limit": 1})
+        self.assertNotIn("MIP_CHUNK_TAG_SUMMARY", cursor.executed[0][0])
 
 
 if __name__ == "__main__":
