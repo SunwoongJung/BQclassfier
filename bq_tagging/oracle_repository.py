@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Any
 
 from .config import Settings
-from .models import BQDomain, Chunk, TagResponse, TargetKeyword
+from .models import BQLeaf, Chunk, TagResponse, TargetKeyword
 from .pipeline_config import (
     OracleChunkSource,
     OutputOperation,
@@ -55,13 +55,13 @@ class OracleRepository:
             connection.ping()
         return (perf_counter() - started) * 1000
 
-    def load_bq_domains(self) -> list[BQDomain]:
+    def load_bq_leaves(self) -> list[BQLeaf]:
         source = self.pipeline.sources.bq
         sql = self.pipeline.read_select_sql(source.sql_file)
-        domains: dict[str, dict[str, Any]] = {}
+        leaves: dict[str, dict[str, Any]] = {}
         LOGGER.info("Oracle BQ query starting | sql_file=%s", source.sql_file)
         with self._pool.acquire() as connection:
-            LOGGER.info("Oracle connection acquired | operation=load_bq_domains")
+            LOGGER.info("Oracle connection acquired | operation=load_bq_leaves")
             with connection.cursor() as cursor:
                 cursor.execute(sql, **_bind_values(sql, source.binds))
                 LOGGER.info("Oracle BQ query executed; reading rows")
@@ -69,21 +69,18 @@ class OracleRepository:
                     row = _row_dict(cursor, raw_row)
                     key = str(_mapped(row, source.columns.key, required=True))
                     current_values = {
-                        "parent_key": _optional_text(row, source.columns.parent_key),
                         "name": str(_mapped(row, source.columns.name, required=True)),
+                        "leaf_entity_nm": _optional_text(row, source.columns.leaf_entity_nm) or "",
+                        "lv1_key": _optional_text(row, source.columns.lv1_key) or "",
+                        "lv1_name": _optional_text(row, source.columns.lv1_name) or "",
+                        "name_path": _optional_text(row, source.columns.name_path) or "",
                         "business_query": _optional_text(row, source.columns.business_query) or "",
                         "description": _optional_text(row, source.columns.description) or "",
-                        "include_criteria": _text_list(
-                            _mapped(row, source.columns.include_criteria)
-                        ),
-                        "exclude_criteria": _text_list(
-                            _mapped(row, source.columns.exclude_criteria)
-                        ),
                     }
-                    current = domains.get(key)
+                    current = leaves.get(key)
                     if current is None:
                         current = {**current_values, "keywords": {}}
-                        domains[key] = current
+                        leaves[key] = current
                     elif any(current[name] != value for name, value in current_values.items()):
                         raise ValueError(f"inconsistent repeated BQ Domain Key: {key}")
 
@@ -95,19 +92,20 @@ class OracleRepository:
                             seqno=identity[0], name=identity[1]
                         )
         result = [
-            BQDomain(
+            BQLeaf(
                 key=key,
-                parent_key=value["parent_key"],
                 name=value["name"],
-                keywords=tuple(value["keywords"].values()),
+                leaf_entity_nm=value["leaf_entity_nm"],
+                lv1_key=value["lv1_key"],
+                lv1_name=value["lv1_name"],
+                name_path=value["name_path"],
                 business_query=value["business_query"],
                 description=value["description"],
-                include_criteria=value["include_criteria"],
-                exclude_criteria=value["exclude_criteria"],
+                keywords=tuple(value["keywords"].values()),
             )
-            for key, value in domains.items()
+            for key, value in leaves.items()
         ]
-        LOGGER.info("Oracle BQ query completed | domain_count=%s", len(result))
+        LOGGER.info("Oracle BQ query completed | leaf_count=%s", len(result))
         return result
 
     def iter_chunks(

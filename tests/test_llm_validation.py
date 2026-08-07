@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from bq_tagging.config import Settings
 from bq_tagging.llm_client import LLMCallError, OpenAICompatibleLLM, parse_json_model
-from bq_tagging.models import BQNode, IntermediateResponse
+from bq_tagging.models import BQLeaf, IntermediateResponse
 
 
 def api_response(content: str):
@@ -50,7 +50,7 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
         client = FakeClient(
             [
                 '{"results":[]}',
-                '{"relevance_score":0.0,"target_keywords":[]}',
+                '{"results":[]}',
             ]
         )
         settings = Settings(
@@ -88,9 +88,9 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
             min_chunk_text_length=1,
         )
         llm = OpenAICompatibleLLM(settings, client=client)
-        node = BQNode("A", None, "Area", depth=1, path=("Area",))
+        leaf = BQLeaf(key="A", name="Area", name_path="Area")
         with patch("bq_tagging.llm_client.asyncio.sleep", new=AsyncMock()):
-            result = await llm.select_children("text", [node])
+            result = await llm.select_leaves("text", [leaf])
         self.assertEqual(result.attempts, 2)
         self.assertEqual(len(result.attempt_logs), 2)
         self.assertIsNotNone(result.attempt_logs[0].error_message)
@@ -102,9 +102,9 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
         client = FakeClient(["bad"])
         settings = Settings(llm_model_intermediate="model", llm_max_retries=0)
         llm = OpenAICompatibleLLM(settings, client=client)
-        node = BQNode("A", None, "Area", depth=1, path=("Area",))
+        leaf = BQLeaf(key="A", name="Area", name_path="Area")
         with self.assertRaises(LLMCallError) as context:
-            await llm.select_children("text", [node])
+            await llm.select_leaves("text", [leaf])
         self.assertEqual(context.exception.attempts, 1)
         self.assertEqual(len(context.exception.attempt_logs), 1)
         self.assertIsNotNone(context.exception.attempt_logs[0].error_message)
@@ -117,15 +117,15 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
             llm_max_retries=0,
         )
         llm = OpenAICompatibleLLM(settings, client=client)
-        node = BQNode("A", None, "Area", depth=1, path=("Area",))
-        await llm.select_children("text", [node])
+        leaf = BQLeaf(key="A", name="Area", name_path="Area")
+        await llm.select_leaves("text", [leaf])
         self.assertEqual(client.completions.last_kwargs["reasoning_effort"], "none")
 
     async def test_role_specific_extra_body_is_forwarded(self) -> None:
         client = FakeClient(
             [
                 '{"results":[]}',
-                '{"relevance_score":0.0,"target_keywords":[]}',
+                '{"results":[]}',
             ]
         )
         settings = Settings(
@@ -150,9 +150,9 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
         )
         settings = Settings(llm_model_intermediate="model", llm_max_retries=0)
         llm = OpenAICompatibleLLM(settings, client=client)
-        node = BQNode("A", None, "Area", depth=1, path=("Area",))
+        leaf = BQLeaf(key="A", name="Area", name_path="Area")
         with self.assertRaises(LLMCallError) as context:
-            await llm.select_children("text", [node])
+            await llm.select_leaves("text", [leaf])
         self.assertTrue(context.exception.pending)
 
 

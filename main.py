@@ -11,9 +11,8 @@ from collections.abc import Awaitable
 from typing import TypeVar
 
 from bq_tagging.batch_runner import BatchRunner
-from bq_tagging.bq_tree import build_bq_tree
 from bq_tagging.config import Settings
-from bq_tagging.dfs_tagger import DfsTagger
+from bq_tagging.flat_tagger import FlatTagger
 from bq_tagging.llm_client import OpenAICompatibleLLM
 from bq_tagging.logging_config import setup_logging
 from bq_tagging.milvus_reader import MilvusReader
@@ -105,20 +104,16 @@ async def run(args: argparse.Namespace) -> int:
             args.chunk_id,
         )
 
-        logger.info("BQ domain load starting")
-        domains = await _await_with_progress(
-            asyncio.to_thread(repository.load_bq_domains),
+        logger.info("BQ leaf load starting")
+        leaves = await _await_with_progress(
+            asyncio.to_thread(repository.load_bq_leaves),
             logger,
-            "BQ domain load",
+            "BQ leaf load",
         )
-        logger.info("BQ domain load completed | domain_count=%s", len(domains))
-        tree = build_bq_tree(domains, settings.max_dfs_depth)
-        logger.info(
-            "BQ tree build completed | node_count=%s | root_count=%s",
-            len(tree.nodes),
-            len(tree.roots),
-        )
-        tagger = DfsTagger(tree, llm, settings)
+        if not leaves:
+            raise ValueError("BQ SELECT returned no rows")
+        logger.info("BQ leaf load completed | leaf_count=%s", len(leaves))
+        tagger = FlatTagger(leaves, llm, settings)
         runner = BatchRunner(tagger, repository, settings)
         await runner.run(chunks, batch_id=batch_id)
         return 0

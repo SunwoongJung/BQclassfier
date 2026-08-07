@@ -14,14 +14,14 @@ from pydantic import BaseModel
 
 from .config import Settings
 from .models import (
-    BQNode,
+    BQLeaf,
+    ConfirmationResponse,
     IntermediateChoice,
     IntermediateResponse,
     LLMAttempt,
     LLMEvaluation,
-    LeafResponse,
 )
-from .prompts import SYSTEM_PROMPT, intermediate_prompt, leaf_prompt
+from .prompts import SYSTEM_PROMPT, confirmation_prompt, selection_prompt
 
 
 LOGGER = logging.getLogger(__name__)
@@ -44,9 +44,9 @@ class LLMCallError(RuntimeError):
 
 
 class TaggingLLM(Protocol):
-    async def select_children(self, text: str, candidates: list[BQNode]) -> LLMEvaluation: ...
+    async def select_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation: ...
 
-    async def evaluate_leaf(self, text: str, node: BQNode) -> LLMEvaluation: ...
+    async def confirm_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation: ...
 
 
 def parse_json_model(content: str, model: type[ModelT]) -> ModelT:
@@ -87,9 +87,8 @@ class OpenAICompatibleLLM:
             (
                 "leaf",
                 self.settings.llm_model_leaf,
-                "Connection test. Return only this JSON object: "
-                '{"relevance_score":0.0,"target_keywords":[]}',
-                LeafResponse,
+                'Connection test. Return only this JSON object: {"results":[]}',
+                ConfirmationResponse,
                 self.settings.llm_leaf_max_tokens,
                 self.settings.llm_leaf_extra_body,
             ),
@@ -110,17 +109,21 @@ class OpenAICompatibleLLM:
                 evaluation.latency_ms,
             )
 
-    async def select_children(self, text: str, candidates: list[BQNode]) -> LLMEvaluation:
+    async def select_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation:
         evaluation = await self._request(
             model=self.settings.llm_model_intermediate,
-            user_prompt=intermediate_prompt(_truncate(text, self.settings.max_chunk_input_tokens), candidates),
+            user_prompt=selection_prompt(
+                _truncate(text, self.settings.max_chunk_input_tokens),
+                leaves,
+                self.settings.max_bq_tags_per_chunk,
+            ),
             response_model=IntermediateResponse,
             max_tokens=self.settings.llm_intermediate_max_tokens,
             extra_body=self.settings.llm_intermediate_extra_body,
         )
         response = evaluation.value
         assert isinstance(response, IntermediateResponse)
-        allowed = {node.key for node in candidates}
+        allowed = {leaf.key for leaf in leaves}
         best: dict[str, IntermediateChoice] = {}
         for result in response.results:
             if result.bqdomain_key in allowed:
@@ -134,13 +137,28 @@ class OpenAICompatibleLLM:
             attempt_logs=evaluation.attempt_logs,
         )
 
-    async def evaluate_leaf(self, text: str, node: BQNode) -> LLMEvaluation:
-        return await self._request(
+    async def confirm_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation:
+        evaluation = await self._request(
             model=self.settings.llm_model_leaf,
-            user_prompt=leaf_prompt(_truncate(text, self.settings.max_chunk_input_tokens), node),
-            response_model=LeafResponse,
+            user_prompt=confirmation_prompt(
+                _truncate(text, self.settings.max_chunk_input_tokens),
+                leaves,
+                max_evidence=self.settings.max_evidence_per_bq,
+                max_evidence_chars=self.settings.max_evidence_chars,
+            ),
+            response_model=ConfirmationResponse,
             max_tokens=self.settings.llm_leaf_max_tokens,
             extra_body=self.settings.llm_leaf_extra_body,
+        )
+        response = evaluation.value
+        assert isinstance(response, ConfirmationResponse)
+        allowed = {leaf.key for leaf in leaves}
+        results = [item for item in response.results if item.bqdomain_key in allowed]
+        return LLMEvaluation(
+            value=ConfirmationResponse(results=results),
+            attempts=evaluation.attempts,
+            latency_ms=evaluation.latency_ms,
+            attempt_logs=evaluation.attempt_logs,
         )
 
     async def _request(

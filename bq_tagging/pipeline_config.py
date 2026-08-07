@@ -61,15 +61,22 @@ ChunkSource = Annotated[MilvusChunkSource | OracleChunkSource, Field(discriminat
 
 
 class BQResultColumns(StrictModel):
+    """Result columns for one terminal BQ path.
+
+    The hierarchy view already flattens ancestors onto each row, so lv1 and the
+    name path are read directly instead of being derived from a parent chain.
+    """
+
     key: Identifier
-    parent_key: Identifier
     name: Identifier
+    lv1_key: Identifier | None = None
+    lv1_name: Identifier | None = None
+    name_path: Identifier | None = None
+    leaf_entity_nm: Identifier | None = None
     keyword_seqno: Identifier | None = None
     keyword_name: Identifier | None = None
     business_query: Identifier | None = None
     description: Identifier | None = None
-    include_criteria: Identifier | None = None
-    exclude_criteria: Identifier | None = None
 
 
 class OracleBQSource(StrictModel):

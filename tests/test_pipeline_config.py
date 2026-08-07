@@ -21,11 +21,17 @@ class PipelineConfigTests(unittest.TestCase):
             pipeline.output.chunk_operations[0].sql_file
         )
         self.assertIn("FROM ING_DOCUMENT_CHUNKS", chunk_sql)
-        self.assertIn("FROM PRTL_BQDOMAIN", select_sql)
-        self.assertIn("PRTL_BQDOMAIN_KEYWORD_MAPP", select_sql)
-        self.assertTrue(select_sql.startswith("SELECT"))
+        # The hierarchy view carries the tree; PRTL_BQDOMAIN only adds descriptions.
+        self.assertIn("FROM VUI_BQDOMAIN_HGIERARCHY", select_sql)
+        self.assertIn("LEFT JOIN PRTL_BQDOMAIN", select_sql)
         self.assertTrue(dml_sql.startswith("DELETE"))
-        self.assertEqual(bind_names(select_sql), {"active", "not_deleted"})
+        self.assertEqual(bind_names(select_sql), set())
+
+    def test_leading_comments_are_accepted_in_input_sql(self) -> None:
+        pipeline = PipelineConfig.load("pipeline.test.json")
+        select_sql = pipeline.read_select_sql(pipeline.sources.bq.sql_file)
+        self.assertTrue(select_sql.startswith("--"))
+        self.assertIn("SELECT h.BQDOMAIN_KEY", select_sql)
 
     def test_rejects_ddl_and_multiple_statements(self) -> None:
         data = json.loads(

@@ -19,16 +19,16 @@
     "bq": {
       "type": "oracle_sql",
       "sql_file": "sql/select_bq.sql",
-      "binds": {
-        "active": "Y",
-        "not_deleted": "N"
-      },
+      "binds": {},
       "columns": {
         "key": "BQ_KEY",
-        "parent_key": "PARENT_BQ_KEY",
         "name": "BQ_NAME",
-        "keyword_seqno": "KEYWORD_SEQNO",
-        "keyword_name": "KEYWORD_NAME"
+        "leaf_entity_nm": "BQ_LEAF_NM",
+        "lv1_key": "BQ_LV1_KEY",
+        "lv1_name": "BQ_LV1_NM",
+        "name_path": "BQ_NAME_PATH",
+        "description": "BQ_ADD_INFO",
+        "business_query": "BQ_CATEGORY"
       }
     }
   },

@@ -1,7 +1,8 @@
 # BQ Tagging Batch
 
-Oracle의 청크 원문(또는 선택적으로 Milvus)을 읽고 Oracle의 BQ 계층을 OpenAI 호환 LLM으로 DFS 탐색한 뒤,
-정규화된 태깅 결과를 Oracle에 저장하는 작은 Python 배치 프로그램입니다.
+Oracle의 청크 원문(또는 선택적으로 Milvus)을 읽고, Oracle의 BQ 종단 경로 전체를 OpenAI 호환
+LLM에 한 번에 제시해 상위 후보를 고른 뒤 확정하고, 정규화된 태깅 결과를 Oracle에 저장하는
+작은 Python 배치 프로그램입니다. 청크 하나당 LLM 호출은 선별 1회 + 확정 1회입니다.
 
 다른 환경이나 Codex에서 작업을 이어갈 때는 [CODEX_HANDOFF.md](CODEX_HANDOFF.md)를
 먼저 읽습니다. 기존 대화에서 확정된 설계, 검증 결과와 남은 작업이 정리되어 있습니다.
@@ -21,9 +22,9 @@ bq_tagging/
   config.py                 환경변수 로드/검증
   pipeline_config.py        Pipeline JSON과 SQL 안전 검증
   models.py                 데이터 모델
-  bq_tree.py                BQ 트리 구성/검증
+  bq_tree.py                로컬 샘플 계층 평탄화(운영 경로는 사용하지 않음)
   llm_client.py, prompts.py LLM 호출/프롬프트
-  dfs_tagger.py             DFS 분류
+  flat_tagger.py            선별 1회 + 확정 1회 분류
   milvus_reader.py          Milvus 순차 조회
   oracle_repository.py      Oracle 조회/저장
   local_data.py             로컬 JSON/JSONL 데이터 로더
@@ -133,7 +134,7 @@ python -m bq_tagging.llm_smoke_test --all --output outputs/ollama_results.jsonl
 기록하므로 대량 결과도 한 번에 메모리에 다시 읽을 필요가 없습니다.
 
 VS Code에서는 `.vscode/launch.json`의 `Ollama - 전체 청크 로그`를 선택하고 F5를
-누르면 Integrated Terminal에서 원문 미리보기, DFS 후보/선택 점수, 최종 BQ/Keyword,
+누르면 Integrated Terminal에서 원문 미리보기, 후보 선별 점수, 최종 BQ/Keyword,
 처리시간이 한 줄씩 출력됩니다. 분류가 끝나면 최종 Top-N에 포함된 경로만
 `최종 선택 경로 | paths=ROOT > ... > LEAF` 형식으로 요약됩니다. 복수 경로는 `||`로
 구분되고 선택 결과가 없으면 `NONE`으로 표시됩니다. 긴 전체 JSON은 `--output` 사용 시
@@ -154,10 +155,10 @@ Qwen 3.5는 기본 추론 과정이 출력 토큰을 사용할 수 있으므로 
 지원하지 않으면 값을 비워 요청에서 제외합니다.
 
 사내 LLM으로 전환할 때는 URL, Key, 중간/최종 모델명과 필요 시 reasoning 설정만
-변경합니다. 나머지 DFS와 프롬프트 코드는 동일하게 사용합니다. `.env`는 Git에서
+변경합니다. 나머지 분류와 프롬프트 코드는 동일하게 사용합니다. `.env`는 Git에서
 제외되며 `.env.ollama.example`만 공유합니다.
 
-로컬 4B 모델은 연결 및 DFS 기능 확인에는 적합하지만, 유사 Keyword를 과잉 선택할 수
+로컬 4B 모델은 연결 및 분류 흐름 확인에는 적합하지만, 유사 Keyword를 과잉 선택할 수
 있습니다. 실제 품질 평가는 업무 담당자가 확정한 BQ 설명, 포함·제외 기준, 정답 데이터로
 별도 수행해야 합니다. 스모크 테스트 성공은 분류 정확도 보장을 의미하지 않습니다.
 
@@ -197,3 +198,59 @@ SELECT b.*, k.BQDOMAIN_KEYWORD_SEQNO, k.BQDOMAIN_KEYWORD_NM
 동일 `CHUNK_ID` 재실행 시 상세/Keyword 행은 현재 결과로 교체되고 요약 행은
 `MERGE`됩니다. 각 청크 저장은 하나의 트랜잭션이며 실패 시 해당 트랜잭션만
 롤백됩니다.
+
+## 태깅 근거
+
+확정 호출은 관련도 점수와 함께 판단 근거를 반환합니다.
+
+- `evidence`: 청크 원문에서 **그대로 발췌한** 구절. `MAX_EVIDENCE_PER_BQ`개,
+  각 `MAX_EVIDENCE_CHARS`자까지 남깁니다.
+- `rationale`: 점수 판단 이유 한 문장.
+- `evidence_verified`: 발췌 구절이 실제로 원문에 있는지 대조한 결과.
+
+자유서술 이유만으로는 사후 창작인지 확인할 수 없으므로 원문 발췌를 함께 받고,
+공백을 정규화한 뒤 원문 포함 여부를 검사합니다. 하나라도 원문에 없으면
+`evidence_verified=false`와 함께 `근거 미검증` 경고 로그를 남깁니다. 이 비율이
+모델 품질 감시 지표가 됩니다.
+
+세 값은 `BQTagDetail`에 담겨 `MIP_CHUNK_TAG_SUMMARY.BQ_TAG_DETAILS` CLOB에
+저장되므로 **테이블 변경이 필요하지 않습니다.**
+
+```sql
+SELECT CHUNK_ID, BQ_TAG_DETAILS
+  FROM MIP_CHUNK_TAG_SUMMARY
+ WHERE CHUNK_ID = 'CHUNK_001';
+```
+
+전용 컬럼으로 조회하려면 `MIP_CHUNK_BQ_TAG`에 컬럼을 추가하고
+`sql/insert_bq_tag.sql`의 bind와 `_tag_rows`의 `detail_rows`에 항목을 더합니다.
+
+선별 호출은 근거를 요구하지 않습니다. 전체 후보를 한 번에 제시하는 호출이라
+후보마다 근거를 생성시키면 출력 토큰이 후보 수에 비례해 늘고, 그것이 그대로 배치
+시간이 되기 때문입니다. 근거는 후보가 몇 건으로 줄어든 확정 호출에서만 받습니다.
+
+## 실행 근거 추적
+
+`MIP_BQ_TAGGING_LOG`에 LLM 호출 단위로 노드, 깊이, 결과 상태, 점수가 남습니다.
+`NODE_TYPE`은 선별 호출이 `SELECT`, 확정 호출이 `CONFIRM`입니다.
+`RESULT_STATUS='PRUNED'` 행은 통과한 후보가 하나도 없었던 호출입니다.
+
+```sql
+SELECT NODE_DEPTH, NODE_TYPE, NODE_BQDOMAIN_KEY, RESULT_STATUS,
+       RELEVANCE_SCORE, LLM_MODEL, LATENCY_MS
+  FROM MIP_BQ_TAGGING_LOG
+ WHERE CHUNK_ID = 'CHUNK_001'
+ ORDER BY NODE_DEPTH, LOG_SEQ;
+```
+
+호출당 한 행이므로 `NODE_BQDOMAIN_KEY`는 비어 있고 `RELEVANCE_SCORE`는 그 호출에서
+채택된 최고 점수입니다. 후보별 점수는 `logs/bq_tagging.log`의 `후보 선별` 라인에서
+확인합니다. 조사 시에는 아래를 켜고 청크 하나만 재실행합니다.
+
+```dotenv
+LOG_LEVEL=DEBUG
+LOG_INCLUDE_CHUNK_TEXT=true
+LOG_INCLUDE_LLM_RESPONSE=true
+```
+
+원문이 로그로 남으므로 운영에서는 켜지 않습니다.

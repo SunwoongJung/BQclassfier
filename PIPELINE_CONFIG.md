@@ -47,11 +47,22 @@ BQ가 Keyword 수만큼 반복되는 것은 허용되며, BQ 기본 정보는 �
 
 `columns`는 SELECT 결과 컬럼명 또는 alias를 다음 논리 필드에 연결합니다.
 
-- 필수: `key`, `parent_key`, `name`
+- 필수: `key`, `name`
+- 선택: `lv1_key`, `lv1_name`, `name_path`, `leaf_entity_nm`
 - 선택: `keyword_seqno`, `keyword_name`, `business_query`, `description`
-- 선택: `include_criteria`, `exclude_criteria`
 
-포함·제외 기준은 JSON 배열 문자열 또는 일반 문자열을 받을 수 있습니다.
+SELECT는 **종단 경로마다 한 행**을 반환합니다. 조상 정보는 뷰에 이미 펼쳐져 있으므로
+`lv1_key`, `lv1_name`, `name_path`를 그대로 매핑하며 부모 키로 트리를 재구성하지
+않습니다. `name_path`가 비면 `name`이 경로 대신 쓰입니다.
+
+기본 구성은 `sql/select_bq.sql`이며 `VUI_BQDOMAIN_HGIERARCHY`에서 계층을 읽고
+`PRTL_BQDOMAIN`을 LEFT JOIN하여 설명(`ADD_INFO`)과 분류(`CAT_001`)만 가져옵니다.
+이 뷰는 사용 중인 BQ만 담고 있어 `USE_YN` 조건이 없습니다.
+
+Keyword가 필요하면 `sources.bq.sql_file`을 `sql/select_bq_with_keywords.sql`로 바꾸고
+`keyword_seqno`, `keyword_name` 매핑과 `not_deleted` bind를 함께 복원합니다. Keyword
+매핑이 없으면 모든 BQ의 허용 Keyword 목록이 비어 `target_keywords`는 항상 빈 배열이
+되고 Keyword 결과 테이블에는 행이 쌓이지 않습니다. BQ 태깅 자체는 정상 동작합니다.
 
 ## 출력
 
@@ -126,7 +137,7 @@ SQL이 사용한 bind만 자동으로 전달하므로 모든 논리 필드를 �
 - 설정 파일 디렉터리 밖의 SQL 경로 금지
 
 테이블 구조나 컬럼명이 변경되면 SQL과 결과 컬럼 매핑만 수정합니다. 내부 `Chunk`,
-`BQDomain`, `TagResponse` 및 DFS 코드는 수정하지 않습니다.
+`BQLeaf`, `TagResponse` 및 분류 코드는 수정하지 않습니다.
 
 현재 Word 기준 예시는 다음 파일에만 물리 스키마를 둡니다.
 

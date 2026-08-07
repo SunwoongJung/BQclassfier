@@ -19,11 +19,17 @@ from bq_tagging.pipeline_config import PipelineConfig
 
 BQ_COLUMNS = [
     "BQ_KEY",
-    "PARENT_BQ_KEY",
     "BQ_NAME",
-    "KEYWORD_SEQNO",
-    "KEYWORD_NAME",
+    "BQ_LEAF_NM",
+    "BQ_LV1_KEY",
+    "BQ_LV1_NM",
+    "BQ_NAME_PATH",
+    "BQ_ADD_INFO",
+    "BQ_CATEGORY",
 ]
+
+# select_bq_with_keywords.sql returns the same rows plus the keyword pair.
+BQ_KEYWORD_COLUMNS = [*BQ_COLUMNS, "KEYWORD_SEQNO", "KEYWORD_NAME"]
 
 
 class FakeCursor:
@@ -45,9 +51,14 @@ class FakeCursor:
     def execute(self, sql, **params):
         self.executed.append((sql, params))
         normalized = " ".join(sql.split()).upper()
-        if "FROM PRTL_BQDOMAIN D" in normalized:
+        if "FROM VUI_BQDOMAIN_HGIERARCHY H" in normalized:
             self.rows = self.bq_rows
-            self.description = [(name,) for name in BQ_COLUMNS]
+            columns = (
+                BQ_KEYWORD_COLUMNS
+                if "KEYWORD_SEQNO" in normalized
+                else BQ_COLUMNS
+            )
+            self.description = [(name,) for name in columns]
         elif "FROM ING_DOCUMENT_CHUNKS C" in normalized:
             self.rows = self.chunk_rows
             self.description = [
@@ -112,8 +123,14 @@ class FakePool:
         return self.connection
 
 
-def bq_row(key, parent, name, seqno=None, keyword=None):
-    return (key, parent, name, seqno, keyword)
+def bq_row(key, name, leaf_nm=None, lv1_key=None, lv1_nm=None, path=None,
+           add_info=None, category=None):
+    return (key, name, leaf_nm, lv1_key, lv1_nm, path, add_info, category)
+
+
+def bq_keyword_row(key, name, leaf_nm=None, lv1_key=None, lv1_nm=None, path=None,
+                   add_info=None, category=None, seqno=None, keyword=None):
+    return (key, name, leaf_nm, lv1_key, lv1_nm, path, add_info, category, seqno, keyword)
 
 
 def tag_response() -> TagResponse:
@@ -162,27 +179,69 @@ class OracleRepositoryTests(unittest.TestCase):
         self.assertEqual(_round_midpoint_toward_zero(12.5), 12)
         self.assertEqual(_round_midpoint_toward_zero(12.6), 13)
 
-    def test_loads_bq_from_external_select_mapping(self) -> None:
+    def test_loads_flattened_leaf_paths_from_external_select(self) -> None:
         cursor = FakeCursor(
             bq_rows=[
-                bq_row("R", None, "Root"),
-                bq_row("L", "R", "Leaf", 10, "Yield"),
+                bq_row(
+                    "C07",
+                    "memory solution",
+                    "memory solution",
+                    "C",
+                    "제품",
+                    "제품 > memory solution",
+                    "메모리 사업",
+                    "제품-라인",
+                ),
             ]
         )
-        domains = OracleRepository(Settings(), pool=FakePool(cursor)).load_bq_domains()
-        by_key = {domain.key: domain for domain in domains}
-        self.assertEqual(by_key["L"].keywords[0].name, "Yield")
+        leaves = OracleRepository(Settings(), pool=FakePool(cursor)).load_bq_leaves()
+        leaf = leaves[0]
+        # 조상 정보는 부모 체인 없이 뷰 컬럼에서 그대로 온다.
+        self.assertEqual(leaf.lv1_key, "C")
+        self.assertEqual(leaf.lv1_name, "제품")
+        self.assertEqual(leaf.name_path, "제품 > memory solution")
+        self.assertEqual(leaf.leaf_entity_nm, "memory solution")
+        self.assertEqual(leaf.description, "메모리 사업")
+        self.assertEqual(leaf.business_query, "제품-라인")
         select_sql = cursor.executed[0][0]
-        self.assertIn("SELECT d.BQDOMAIN_KEY AS BQ_KEY", select_sql)
-        self.assertEqual(cursor.executed[0][1], {"active": "Y", "not_deleted": "N"})
+        self.assertIn("FROM VUI_BQDOMAIN_HGIERARCHY", select_sql)
+        self.assertEqual(cursor.executed[0][1], {})
+
+    def test_missing_optional_columns_become_empty_strings(self) -> None:
+        cursor = FakeCursor(bq_rows=[bq_row("C07", "memory solution")])
+        leaves = OracleRepository(Settings(), pool=FakePool(cursor)).load_bq_leaves()
+        self.assertEqual(leaves[0].description, "")
+        self.assertEqual(leaves[0].business_query, "")
+        self.assertEqual(leaves[0].lv1_key, "")
+        # path_text 는 NAME_PATH 가 비면 이름으로 대체된다.
+        self.assertEqual(leaves[0].path_text, "memory solution")
+
+    def test_keyword_select_folds_repeated_rows_into_one_leaf(self) -> None:
+        pipeline = PipelineConfig.load("pipeline.test.json")
+        pipeline.sources.bq.sql_file = "sql/select_bq_with_keywords.sql"
+        pipeline.sources.bq.binds = {"not_deleted": "N"}
+        pipeline.sources.bq.columns.keyword_seqno = "KEYWORD_SEQNO"
+        pipeline.sources.bq.columns.keyword_name = "KEYWORD_NAME"
+        cursor = FakeCursor(
+            bq_rows=[
+                bq_keyword_row("C07", "memory solution", seqno=10, keyword="Yield"),
+                bq_keyword_row("C07", "memory solution", seqno=11, keyword="DRAM"),
+            ]
+        )
+        leaves = OracleRepository(
+            Settings(), pipeline, pool=FakePool(cursor)
+        ).load_bq_leaves()
+        self.assertEqual(len(leaves), 1)
+        self.assertEqual([keyword.name for keyword in leaves[0].keywords], ["Yield", "DRAM"])
+        self.assertEqual(cursor.executed[0][1], {"not_deleted": "N"})
 
     def test_repeated_bq_rows_must_be_consistent(self) -> None:
         cursor = FakeCursor(
-            bq_rows=[bq_row("R", None, "Root"), bq_row("R", None, "Different")]
+            bq_rows=[bq_row("R", "Root"), bq_row("R", "Different")]
         )
         repository = OracleRepository(Settings(), pool=FakePool(cursor))
         with self.assertRaisesRegex(ValueError, "inconsistent"):
-            repository.load_bq_domains()
+            repository.load_bq_leaves()
 
     def test_save_runs_external_dml_in_one_transaction(self) -> None:
         cursor = FakeCursor()

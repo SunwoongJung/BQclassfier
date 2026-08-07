@@ -9,11 +9,10 @@ import logging
 from pathlib import Path
 from time import perf_counter
 
-from .bq_tree import build_bq_tree
 from .config import Settings
-from .dfs_tagger import DfsTagger
+from .flat_tagger import FlatTagger
 from .llm_client import OpenAICompatibleLLM
-from .local_data import iter_chunks_jsonl, load_bq_domains_json
+from .local_data import iter_chunks_jsonl, load_bq_leaves_json
 from .logging_config import setup_logging
 from .models import TaggingStatus
 
@@ -41,12 +40,11 @@ async def run(args: argparse.Namespace) -> int:
         chunks = [chunk for chunk in chunks if chunk.chunk_id == chunk_id]
         if not chunks:
             raise ValueError(f"chunk not found: {chunk_id}")
-    domains = load_bq_domains_json(args.bq)
-    tree = build_bq_tree(domains, max_depth=settings.max_dfs_depth)
+    leaves = load_bq_leaves_json(args.bq, max_depth=settings.max_dfs_depth)
     llm = OpenAICompatibleLLM(settings)
     responses = []
     try:
-        tagger = DfsTagger(tree, llm, settings)
+        tagger = FlatTagger(leaves, llm, settings)
         for index, chunk in enumerate(chunks, start=1):
             started = perf_counter()
             logging.info(

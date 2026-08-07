@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from .models import BQDomain, Chunk, TargetKeyword
+from .models import BQDomain, BQLeaf, Chunk, TargetKeyword
 
 
 def iter_chunks_jsonl(path: str | Path) -> Iterator[Chunk]:
@@ -74,6 +74,33 @@ def load_bq_domains_json(path: str | Path) -> list[BQDomain]:
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid BQ item {index}: {exc}") from exc
     return domains
+
+
+def load_bq_leaves_json(path: str | Path, max_depth: int = 5) -> list[BQLeaf]:
+    """Flatten a parent-key sample taxonomy into the terminal paths the tagger scores.
+
+    Production reads terminal paths straight from the hierarchy view. The bundled
+    sample data still describes a parent chain, so it is folded here instead of
+    teaching the classifier about two shapes.
+    """
+    from .bq_tree import build_bq_tree
+
+    tree = build_bq_tree(load_bq_domains_json(path), max_depth=max_depth)
+    return [
+        BQLeaf(
+            key=node.key,
+            name=node.name,
+            leaf_entity_nm=node.name,
+            lv1_key=node.lv1_key,
+            lv1_name=node.lv1_name,
+            name_path=node.path_text,
+            business_query=node.business_query,
+            description=node.description,
+            keywords=node.keywords,
+        )
+        for node in tree.nodes.values()
+        if node.is_leaf
+    ]
 
 
 def _string_tuple(value: Any) -> tuple[str, ...]:

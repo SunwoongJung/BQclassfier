@@ -35,6 +35,29 @@ class BQDomain:
     exclude_criteria: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class BQLeaf:
+    """One terminal BQ path, the unit the classifier scores.
+
+    VUI_BQDOMAIN_HGIERARCHY stores one row per terminal path with its ancestors
+    already flattened, so nothing here has to be derived from a parent chain.
+    """
+
+    key: str
+    name: str
+    leaf_entity_nm: str = ""
+    lv1_key: str = ""
+    lv1_name: str = ""
+    name_path: str = ""
+    business_query: str = ""
+    description: str = ""
+    keywords: tuple[TargetKeyword, ...] = ()
+
+    @property
+    def path_text(self) -> str:
+        return self.name_path or self.name
+
+
 @dataclass(slots=True)
 class BQNode:
     key: str
@@ -74,9 +97,16 @@ class KeywordSelection(BaseModel):
     name: str
 
 
-class LeafResponse(BaseModel):
+class ConfirmedTag(BaseModel):
+    bqdomain_key: str
     relevance_score: float = Field(ge=0.0, le=1.0)
+    evidence: list[str] = Field(default_factory=list)
+    rationale: str = ""
     target_keywords: list[KeywordSelection] = Field(default_factory=list)
+
+
+class ConfirmationResponse(BaseModel):
+    results: list[ConfirmedTag] = Field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +120,7 @@ class LLMAttempt:
 
 @dataclass(frozen=True, slots=True)
 class LLMEvaluation:
-    value: IntermediateResponse | LeafResponse
+    value: "IntermediateResponse | ConfirmationResponse"
     attempts: int = 1
     latency_ms: float = 0.0
     attempt_logs: tuple[LLMAttempt, ...] = ()
@@ -111,6 +141,9 @@ class BQTagDetail(BaseModel):
     lv1_bqdomain_key: str
     lv1_bqdomain_nm: str
     target_keywords: list[KeywordSelection] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    evidence_verified: bool = False
 
 
 class LLMCallLog(BaseModel):
