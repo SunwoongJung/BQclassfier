@@ -30,6 +30,11 @@ bq_tagging/
   local_data.py             로컬 JSON/JSONL 데이터 로더
   batch_runner.py           동시 처리/집계
   logging_config.py         콘솔/회전 파일 로그
+ui/                         리뷰 UI (FastAPI + 정적 JS, 빌드 없음)
+  server.py                 조회/리뷰 API
+  signals.py                의심 신호 판정
+  sql/                      UI 조회 SQL
+  static/                   index.html, app.js, app.css
 tests/                      외부 서비스 없는 단위 테스트
 ```
 
@@ -71,10 +76,11 @@ PIPELINE_CONFIG_PATH=./pipeline.test.json
 - Oracle BQ/Keyword SELECT, bind 값, 결과 컬럼 매핑
 - 결과 테이블의 INSERT·UPDATE·DELETE·MERGE SQL과 실행 순서
 
-코드는 `TagResponse`를 다음 네 가지 논리 행 소스로 변환하고, Pipeline에 정의한 DML에
+코드는 `TagResponse`를 다음 논리 행 소스로 변환하고, Pipeline에 정의한 DML에
 필요한 bind만 전달합니다.
 
 - 요약: 상태, BQ/Lv1 목록, Keyword/상세 JSON, 건수, LLM 호출·재시도, 완료 시각, 오류
+- BQ 후보: 선별된 경로마다 순위, 선별/확정 점수, 채택 여부, 탈락 사유, 근거
 - BQ 상세: `CHUNK_ID`, `BQDOMAIN_KEY`, 이름, leaf 이름, 관련도, Lv1 Key/이름
 - Keyword: `CHUNK_ID`, `BQDOMAIN_KEY`, Keyword SEQNO/이름
 - LLM 호출: 모델, 노드, 깊이, 토큰, latency, 상태, 점수, 오류
@@ -195,9 +201,9 @@ SELECT b.*, k.BQDOMAIN_KEYWORD_SEQNO, k.BQDOMAIN_KEYWORD_NM
  WHERE b.CHUNK_ID = 'CHUNK_001';
 ```
 
-동일 `CHUNK_ID` 재실행 시 상세/Keyword 행은 현재 결과로 교체되고 요약 행은
-`MERGE`됩니다. 각 청크 저장은 하나의 트랜잭션이며 실패 시 해당 트랜잭션만
-롤백됩니다.
+위 조회는 청크의 모든 배치 결과를 함께 반환하므로 특정 실행만 보려면 `BATCH_ID`를
+함께 겁니다. 같은 배치 안에서 청크를 재시도하면 그 배치의 행만 교체됩니다. 각 청크
+저장은 하나의 트랜잭션이며 실패 시 해당 트랜잭션만 롤백됩니다.
 
 ## 태깅 근거
 
@@ -254,3 +260,44 @@ LOG_INCLUDE_LLM_RESPONSE=true
 ```
 
 원문이 로그로 남으므로 운영에서는 켜지 않습니다.
+
+## 배치 스냅샷
+
+결과는 실행 단위(`BATCH_ID`)로 닫힙니다. 배치마다 대상 청크 모수가 달라질 수 있어
+배치 간 결과를 참조하거나 비교하지 않습니다. 같은 청크를 다시 실행하면 이전 배치를
+덮어쓰지 않고 새 배치 행이 쌓입니다. DELETE는 `CHUNK_ID`와 `BATCH_ID`를 함께 걸어
+같은 배치 안의 재시도만 정리합니다.
+
+필요한 DDL은 [sql/ddl/mip_tables.sql](sql/ddl/mip_tables.sql)에 있습니다. 파이프라인이
+읽는 파일이 아니므로 실제 스키마에 맞게 조정한 뒤 직접 실행합니다.
+
+## 리뷰 UI
+
+태깅이 틀린 것 같은 청크만 모아 보고 원인을 찾는 도구입니다. 전수 라벨링이나 자동
+보정이 아닙니다 — 판정 기준이 확정되지 않은 단계에서 사람 평가로 임계값을 자동
+조정하면 잘못된 기준이 고착되기 때문입니다.
+
+```bash
+python -m uvicorn ui.server:app --port 8000
+```
+
+`http://localhost:8000` 에서 배치를 고르면 의심 청크가 먼저 나옵니다. 행을 누르면
+원문과 후보 5건이 그 자리에서 펼쳐지고, 근거로 인용된 구절이 원문에 하이라이트됩니다.
+원문 대조에 실패한 인용은 다른 색으로 표시됩니다.
+
+의심 신호는 [ui/signals.py](ui/signals.py)에서 계산하며 사람 라벨 없이 첫 실행부터
+동작합니다.
+
+| 신호 | 조건 |
+|---|---|
+| 근거 미검증 | 채택됐는데 인용이 원문에 없음 |
+| 확정 누락 | 확정 호출이 후보를 아예 언급하지 않음 |
+| 점수 경계 | 확정 점수가 0.50~0.60 |
+| 선별↔확정 괴리 | 선별 점수가 확정보다 0.30 이상 높음 |
+| 과소 태깅 | 채택 0건인데 선별 최고 점수가 0.70 이상 |
+
+신호는 **검토 우선순위일 뿐 판정이 아닙니다.** 신호에 걸리지 않는 오답은 못 잡으므로,
+주기적으로 무작위 표본도 함께 확인해야 합니다.
+
+리뷰 결과(`MIP_CHUNK_TAG_REVIEW`)는 배치 스코프이며 다음 배치로 넘어가지 않습니다.
+용도는 오답을 모아 BQ 정의·임계값·프롬프트 중 무엇을 고칠지 정하는 것입니다.

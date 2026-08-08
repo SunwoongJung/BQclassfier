@@ -209,7 +209,12 @@ class OracleRepository:
         if not source_rows:
             return
         rows = [_merge_and_bind(sql, row, operation.binds) for row in source_rows]
-        if operation.row_source in {"bq_details", "target_keywords", "llm_calls"}:
+        if operation.row_source in {
+            "bq_details",
+            "target_keywords",
+            "bq_candidates",
+            "llm_calls",
+        }:
             cursor.executemany(sql, rows)
         else:
             cursor.execute(sql, **rows[0])
@@ -223,6 +228,7 @@ def _tag_rows(
 ) -> dict[str, list[dict[str, Any]]]:
     detail_payload = [item.model_dump(mode="json") for item in response.bq_tag_details]
     response_row = {
+        "batch_id": batch_id,
         "chunk_id": response.chunk_id,
         "status": str(response.tagging_status),
         "bqdomain_keys_csv": ",".join(response.bqdomain_keys),
@@ -241,6 +247,7 @@ def _tag_rows(
     }
     detail_rows = [
         {
+            "batch_id": batch_id,
             "chunk_id": response.chunk_id,
             "bq_key": detail.bqdomain_key,
             "bq_name": detail.bqdomain_nm,
@@ -256,6 +263,7 @@ def _tag_rows(
     ]
     keyword_rows = [
         {
+            "batch_id": batch_id,
             "chunk_id": response.chunk_id,
             "bq_key": detail.bqdomain_key,
             "seqno": keyword.seqno,
@@ -263,6 +271,24 @@ def _tag_rows(
         }
         for detail in response.bq_tag_details
         for keyword in detail.target_keywords
+    ]
+    candidate_rows = [
+        {
+            "batch_id": batch_id,
+            "chunk_id": response.chunk_id,
+            "bq_key": candidate.bqdomain_key,
+            "bq_name": candidate.bqdomain_nm,
+            "name_path": candidate.name_path,
+            "rank_no": candidate.rank_no,
+            "select_score": candidate.select_score,
+            "confirm_score": candidate.confirm_score,
+            "accepted_yn": "Y" if candidate.accepted else "N",
+            "reject_reason": candidate.reject_reason,
+            "evidence_json": json.dumps(candidate.evidence, ensure_ascii=False),
+            "rationale": candidate.rationale,
+            "evidence_verified_yn": "Y" if candidate.evidence_verified else "N",
+        }
+        for candidate in response.bq_candidates
     ]
     llm_call_rows = [
         {
@@ -277,6 +303,7 @@ def _tag_rows(
         "response": [response_row],
         "bq_details": detail_rows,
         "target_keywords": keyword_rows,
+        "bq_candidates": candidate_rows,
         "llm_calls": llm_call_rows,
     }
 

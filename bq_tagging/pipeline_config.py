@@ -95,7 +95,12 @@ class OutputOperation(StrictModel):
     name: str
     sql_file: str
     row_source: Literal[
-        "response", "bq_details", "target_keywords", "llm_calls", "batch_summary"
+        "response",
+        "bq_details",
+        "target_keywords",
+        "bq_candidates",
+        "llm_calls",
+        "batch_summary",
     ]
     binds: dict[str, Scalar] = Field(default_factory=dict)
 

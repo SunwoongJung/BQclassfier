@@ -29,6 +29,10 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 CODE_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
+class ResponseParseError(RuntimeError):
+    """Raised when a response cannot be parsed, carrying why the response looked that way."""
+
+
 class LLMCallError(RuntimeError):
     def __init__(
         self,
@@ -202,8 +206,19 @@ class OpenAICompatibleLLM:
                     result = await self._client.chat.completions.create(**kwargs)
                 elapsed_ms = (perf_counter() - started) * 1000
                 total_latency_ms += elapsed_ms
-                content = result.choices[0].message.content or ""
-                parsed = parse_json_model(content, response_model)
+                choice = result.choices[0]
+                content = choice.message.content or ""
+                try:
+                    parsed = parse_json_model(content, response_model)
+                except Exception as exc:
+                    # Without this the response is lost exactly when it is needed:
+                    # the success-path response log below is never reached.
+                    raise ResponseParseError(
+                        f"{type(exc).__name__}: {exc}"
+                        f" | finish_reason={getattr(choice, 'finish_reason', None)}"
+                        f" | content_len={len(content)}"
+                        f" | content={_snippet(content)}"
+                    ) from exc
                 usage = getattr(result, "usage", None)
                 attempt_logs.append(
                     LLMAttempt(
@@ -278,6 +293,14 @@ class OpenAICompatibleLLM:
             result = close()
             if hasattr(result, "__await__"):
                 await result
+
+
+def _snippet(content: str, limit: int = 300) -> str:
+    """Short single-line view of a response for failure logs."""
+    if not content:
+        return "[empty]"
+    flat = " ".join(content.split())
+    return flat[:limit] + ("..." if len(flat) > limit else "")
 
 
 def _truncate(text: str, max_tokens: int) -> str:

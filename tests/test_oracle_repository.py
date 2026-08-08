@@ -7,6 +7,7 @@ from pathlib import Path
 
 from bq_tagging.config import Settings
 from bq_tagging.models import (
+    BQCandidate,
     BQTagDetail,
     KeywordSelection,
     LLMCallLog,
@@ -151,6 +152,27 @@ def tag_response() -> TagResponse:
                 target_keywords=[KeywordSelection(seqno=10, name="Yield")],
             )
         ],
+        bq_candidates=[
+            BQCandidate(
+                bqdomain_key="L",
+                bqdomain_nm="Leaf",
+                name_path="Root > Leaf",
+                rank_no=1,
+                select_score=0.88,
+                confirm_score=0.9,
+                accepted=True,
+            ),
+            BQCandidate(
+                bqdomain_key="X",
+                bqdomain_nm="Other",
+                name_path="Root > Other",
+                rank_no=2,
+                select_score=0.71,
+                confirm_score=0.2,
+                accepted=False,
+                reject_reason="BELOW_THRESHOLD",
+            ),
+        ],
         llm_call_logs=[
             LLMCallLog(
                 node_bqdomain_key="L",
@@ -247,18 +269,48 @@ class OracleRepositoryTests(unittest.TestCase):
         cursor = FakeCursor()
         pool = FakePool(cursor)
         repository = OracleRepository(Settings(), pool=pool)
-        repository.save_tag_response(tag_response())
+        repository.save_tag_response(tag_response(), batch_id="B1")
         sql_text = " ".join(sql for sql, _ in cursor.executed).upper()
         self.assertIn("DELETE FROM MIP_CHUNK_TARGET_KEYWORD", sql_text)
         self.assertIn("DELETE FROM MIP_CHUNK_BQ_TAG", sql_text)
-        self.assertIn("MERGE INTO MIP_CHUNK_TAG_SUMMARY", sql_text)
+        self.assertIn("DELETE FROM MIP_CHUNK_BQ_CANDIDATE", sql_text)
+        self.assertIn("INSERT INTO MIP_CHUNK_TAG_SUMMARY", sql_text)
         self.assertEqual(pool.connection.commits, 1)
         self.assertEqual(pool.connection.rollbacks, 0)
-        self.assertEqual(len(cursor.executed_many), 3)
+        self.assertEqual(len(cursor.executed_many), 4)
         log_sql, log_rows = cursor.executed_many[-1]
         self.assertIn("INSERT INTO MIP_BQ_TAGGING_LOG", log_sql)
-        self.assertEqual(log_rows[0]["batch_id"], "")
+        self.assertEqual(log_rows[0]["batch_id"], "B1")
         self.assertEqual(log_rows[0]["latency_ms"], 12)
+
+    def test_every_result_row_carries_the_batch_id(self) -> None:
+        # 배치 스냅샷이므로 모든 결과 행이 자기 배치를 알고 있어야 한다.
+        cursor = FakeCursor()
+        repository = OracleRepository(Settings(), pool=FakePool(cursor))
+        repository.save_tag_response(tag_response(), batch_id="B1")
+        for sql, rows in cursor.executed_many:
+            self.assertEqual(rows[0]["batch_id"], "B1", sql)
+        for sql, binds in cursor.executed:
+            if "DELETE" in sql.upper() or "INSERT INTO MIP_CHUNK_TAG_SUMMARY" in sql.upper():
+                self.assertEqual(binds["batch_id"], "B1", sql)
+
+    def test_rejected_candidates_are_persisted(self) -> None:
+        cursor = FakeCursor()
+        repository = OracleRepository(Settings(), pool=FakePool(cursor))
+        repository.save_tag_response(tag_response(), batch_id="B1")
+        candidate_sql, rows = next(
+            (sql, rows)
+            for sql, rows in cursor.executed_many
+            if "MIP_CHUNK_BQ_CANDIDATE" in sql
+        )
+        by_key = {row["bq_key"]: row for row in rows}
+        self.assertEqual(by_key["L"]["accepted_yn"], "Y")
+        self.assertIsNone(by_key["L"]["reject_reason"])
+        # 탈락 후보도 사유와 함께 남는다.
+        self.assertEqual(by_key["X"]["accepted_yn"], "N")
+        self.assertEqual(by_key["X"]["reject_reason"], "BELOW_THRESHOLD")
+        self.assertEqual(by_key["X"]["confirm_score"], 0.2)
+        self.assertEqual(by_key["X"]["rank_no"], 2)
 
     def test_output_operation_can_be_replaced_with_update(self) -> None:
         data = json.loads(

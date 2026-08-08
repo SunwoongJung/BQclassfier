@@ -40,10 +40,16 @@
       {"name": "insert_bq_details", "sql_file": "sql/insert_bq_tag.sql", "row_source": "bq_details"},
       {"name": "insert_target_keywords", "sql_file": "sql/insert_target_keyword.sql", "row_source": "target_keywords"},
       {
-        "name": "upsert_tag_summary",
-        "sql_file": "sql/merge_tag_summary.sql",
+        "name": "delete_previous_bq_candidates",
+        "sql_file": "sql/delete_bq_candidates.sql",
+        "row_source": "response"
+      },
+      {"name": "insert_bq_candidates", "sql_file": "sql/insert_bq_candidate.sql", "row_source": "bq_candidates"},
+      {
+        "name": "insert_tag_summary",
+        "sql_file": "sql/insert_tag_summary.sql",
         "row_source": "response",
-        "binds": {"reg_id": "SYSTEM", "chg_id": "SYSTEM"}
+        "binds": {"reg_id": "SYSTEM"}
       },
       {"name": "insert_llm_call_logs", "sql_file": "sql/insert_llm_call_log.sql", "row_source": "llm_calls"}
     ],

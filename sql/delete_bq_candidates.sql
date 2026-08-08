@@ -1,0 +1,3 @@
+DELETE FROM MIP_CHUNK_BQ_CANDIDATE
+ WHERE CHUNK_ID = :chunk_id
+   AND BATCH_ID = :batch_id

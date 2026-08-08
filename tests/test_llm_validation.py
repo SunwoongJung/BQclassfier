@@ -9,9 +9,14 @@ from bq_tagging.llm_client import LLMCallError, OpenAICompatibleLLM, parse_json_
 from bq_tagging.models import BQLeaf, IntermediateResponse
 
 
-def api_response(content: str):
+def api_response(content: str, finish_reason: str = "stop"):
     return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content),
+                finish_reason=finish_reason,
+            )
+        ],
         usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
     )
 
@@ -22,12 +27,13 @@ class FakeCompletions:
         self.calls = 0
         self.last_kwargs = None
         self.call_kwargs = []
+        self.finish_reason = "stop"
 
     async def create(self, **kwargs):
         self.calls += 1
         self.last_kwargs = kwargs
         self.call_kwargs.append(kwargs)
-        return api_response(next(self.contents))
+        return api_response(next(self.contents), self.finish_reason)
 
 
 class FakeClient:
@@ -143,6 +149,29 @@ class LLMValidationTests(unittest.IsolatedAsyncioTestCase):
             {"chat_template_kwargs": {"enable_thinking": False}},
         )
         self.assertNotIn("extra_body", client.completions.call_kwargs[1])
+
+    async def test_parse_failure_reports_finish_reason_and_content(self) -> None:
+        # 잘린 응답은 로그만으로 max_tokens 문제임을 알 수 있어야 한다.
+        client = FakeClient(['{"results":[{"bqdomain_key":"A","relevance_sco'])
+        client.completions.finish_reason = "length"
+        settings = Settings(llm_model_intermediate="model", llm_max_retries=0)
+        llm = OpenAICompatibleLLM(settings, client=client)
+        leaf = BQLeaf(key="A", name="Area", name_path="Area")
+        with self.assertRaises(LLMCallError) as context:
+            await llm.select_leaves("text", [leaf])
+        message = str(context.exception)
+        self.assertIn("finish_reason=length", message)
+        self.assertIn('{"results"', message)
+
+    async def test_empty_response_is_reported_as_empty(self) -> None:
+        client = FakeClient([""])
+        settings = Settings(llm_model_intermediate="model", llm_max_retries=0)
+        llm = OpenAICompatibleLLM(settings, client=client)
+        leaf = BQLeaf(key="A", name="Area", name_path="Area")
+        with self.assertRaises(LLMCallError) as context:
+            await llm.select_leaves("text", [leaf])
+        self.assertIn("content=[empty]", str(context.exception))
+        self.assertIn("content_len=0", str(context.exception))
 
     async def test_rate_limit_exhaustion_is_marked_pending(self) -> None:
         client = SimpleNamespace(

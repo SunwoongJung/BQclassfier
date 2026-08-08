@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from .config import Settings
 from .llm_client import LLMCallError, TaggingLLM
 from .models import (
+    BQCandidate,
     BQLeaf,
     BQTagDetail,
     Chunk,
@@ -31,6 +32,23 @@ LOGGER = logging.getLogger(__name__)
 
 SELECT = "SELECT"
 CONFIRM = "CONFIRM"
+
+BELOW_THRESHOLD = "BELOW_THRESHOLD"
+NOT_RETURNED = "NOT_RETURNED"
+
+
+@dataclass(slots=True)
+class _Judged:
+    """A shortlisted leaf plus the confirmation verdict, kept even when rejected."""
+
+    leaf: BQLeaf
+    select_score: float
+    confirm_score: float | None = None
+    detail: BQTagDetail | None = None
+    reject_reason: str | None = NOT_RETURNED
+    evidence: list[str] = field(default_factory=list)
+    rationale: str = ""
+    evidence_verified: bool = False
 
 
 def _normalize(value: str) -> str:
@@ -119,15 +137,17 @@ class FlatTagger:
             )
             return self._response(chunk.chunk_id, [], metrics)
         try:
-            shortlist = await self._select(text, metrics, chunk.chunk_id)
-            details = (
-                await self._confirm(text, shortlist, metrics, chunk.chunk_id)
-                if shortlist
-                else []
+            judged = await self._select(text, metrics, chunk.chunk_id)
+            if judged:
+                await self._confirm(text, judged, metrics, chunk.chunk_id)
+            # 선별이 이미 max_bq_tags_per_chunk 로 자르고 확정은 줄이기만 하므로
+            # 여기서 다시 상한을 적용할 필요가 없다.
+            accepted = [item for item in judged if item.detail is not None]
+            accepted.sort(key=lambda item: item.detail.relevance_score, reverse=True)
+            details = [item.detail for item in accepted if item.detail is not None]
+            response = self._response(
+                chunk.chunk_id, details, metrics, self._candidates(judged)
             )
-            details.sort(key=lambda item: item.relevance_score, reverse=True)
-            details = details[: self.settings.max_bq_tags_per_chunk]
-            response = self._response(chunk.chunk_id, details, metrics)
             self._log_selected_paths(chunk.chunk_id, response.bqdomain_keys)
             LOGGER.info(
                 "청크 판정 완료 | chunk=%s | status=%s | bq=%s | keywords=%s | calls=%s",
@@ -147,7 +167,7 @@ class FlatTagger:
 
     async def _select(
         self, text: str, metrics: _CallMetrics, chunk_id: str
-    ) -> list[BQLeaf]:
+    ) -> list[_Judged]:
         try:
             evaluation = await self.llm.select_leaves(text, self.leaves)
         except LLMCallError as exc:
@@ -161,7 +181,10 @@ class FlatTagger:
             key=lambda item: item.relevance_score,
             reverse=True,
         )[: self.settings.max_bq_tags_per_chunk]
-        shortlist = [self.by_key[item.bqdomain_key] for item in ranked]
+        shortlist = [
+            _Judged(leaf=self.by_key[item.bqdomain_key], select_score=item.relevance_score)
+            for item in ranked
+        ]
         metrics.add_evaluation(
             evaluation,
             node_type=SELECT,
@@ -173,32 +196,46 @@ class FlatTagger:
             chunk_id,
             len(self.leaves),
             len(response.results),
-            [leaf.key for leaf in shortlist],
-            [round(item.relevance_score, 3) for item in ranked],
+            [item.leaf.key for item in shortlist],
+            [round(item.select_score, 3) for item in shortlist],
             extra={
                 "chunk_id": chunk_id,
                 "candidate_count": len(self.leaves),
-                "shortlist_keys": [leaf.key for leaf in shortlist],
-                "shortlist_scores": [item.relevance_score for item in ranked],
+                "shortlist_keys": [item.leaf.key for item in shortlist],
+                "shortlist_scores": [item.select_score for item in shortlist],
             },
         )
         return shortlist
 
     async def _confirm(
-        self, text: str, shortlist: list[BQLeaf], metrics: _CallMetrics, chunk_id: str
-    ) -> list[BQTagDetail]:
+        self, text: str, shortlist: list[_Judged], metrics: _CallMetrics, chunk_id: str
+    ) -> None:
         try:
-            evaluation = await self.llm.confirm_leaves(text, shortlist)
+            evaluation = await self.llm.confirm_leaves(
+                text, [item.leaf for item in shortlist]
+            )
         except LLMCallError as exc:
             metrics.add_error(exc, node_type=CONFIRM)
             raise
         response = evaluation.value
         if not isinstance(response, ConfirmationResponse):
             raise TypeError("confirmation LLM call returned the wrong response type")
-        details: list[BQTagDetail] = []
+        judged_by_key = {item.leaf.key: item for item in shortlist}
+        accepted_scores: list[float] = []
         for item in response.results:
-            leaf = self.by_key[item.bqdomain_key]
+            judged = judged_by_key.get(item.bqdomain_key)
+            if judged is None:
+                continue
+            leaf = judged.leaf
+            judged.confirm_score = item.relevance_score
+            evidence, verified = self._verify_evidence(text, item.evidence)
+            judged.evidence = evidence
+            judged.rationale = _normalize(item.rationale)[
+                : self.settings.max_rationale_chars
+            ]
+            judged.evidence_verified = verified
             if item.relevance_score < self.settings.leaf_threshold:
+                judged.reject_reason = BELOW_THRESHOLD
                 LOGGER.info(
                     "최종 판정 | chunk=%s | bq=%s | score=%.3f | accepted=false",
                     chunk_id,
@@ -207,8 +244,8 @@ class FlatTagger:
                     extra={"chunk_id": chunk_id},
                 )
                 continue
-            evidence, verified = self._verify_evidence(text, item.evidence)
-            detail = BQTagDetail(
+            judged.reject_reason = None
+            judged.detail = BQTagDetail(
                 bqdomain_key=leaf.key,
                 bqdomain_nm=leaf.name,
                 leaf_entity_nm=leaf.leaf_entity_nm or leaf.name,
@@ -217,10 +254,11 @@ class FlatTagger:
                 lv1_bqdomain_nm=leaf.lv1_name,
                 target_keywords=self._allowed_keywords(leaf, item.target_keywords),
                 evidence=evidence,
-                rationale=_normalize(item.rationale)[: self.settings.max_rationale_chars],
+                rationale=judged.rationale,
                 evidence_verified=verified,
             )
-            details.append(detail)
+            detail = judged.detail
+            accepted_scores.append(item.relevance_score)
             LOGGER.info(
                 "최종 판정 | chunk=%s | bq=%s | score=%.3f | keywords=%s | accepted=true"
                 " | evidence_verified=%s | rationale=%s",
@@ -247,10 +285,28 @@ class FlatTagger:
         metrics.add_evaluation(
             evaluation,
             node_type=CONFIRM,
-            result_status="TAGGED" if details else "PRUNED",
-            relevance_score=max((item.relevance_score for item in details), default=None),
+            result_status="TAGGED" if accepted_scores else "PRUNED",
+            relevance_score=max(accepted_scores, default=None),
         )
-        return details
+
+    @staticmethod
+    def _candidates(judged: list[_Judged]) -> list[BQCandidate]:
+        return [
+            BQCandidate(
+                bqdomain_key=item.leaf.key,
+                bqdomain_nm=item.leaf.name,
+                name_path=item.leaf.path_text,
+                rank_no=rank,
+                select_score=item.select_score,
+                confirm_score=item.confirm_score,
+                accepted=item.detail is not None,
+                reject_reason=item.reject_reason,
+                evidence=item.evidence,
+                rationale=item.rationale,
+                evidence_verified=item.evidence_verified,
+            )
+            for rank, item in enumerate(judged, start=1)
+        ]
 
     def _allowed_keywords(
         self, leaf: BQLeaf, selected: list[KeywordSelection]
@@ -295,7 +351,10 @@ class FlatTagger:
 
     @staticmethod
     def _response(
-        chunk_id: str, details: list[BQTagDetail], metrics: _CallMetrics
+        chunk_id: str,
+        details: list[BQTagDetail],
+        metrics: _CallMetrics,
+        candidates: list[BQCandidate] | None = None,
     ) -> TagResponse:
         keyword_names = list(
             dict.fromkeys(keyword.name for detail in details for keyword in detail.target_keywords)
@@ -311,6 +370,7 @@ class FlatTagger:
             llm_latency_ms=metrics.latency_ms,
             retry_count=metrics.retries,
             llm_call_logs=list(metrics.logs),
+            bq_candidates=list(candidates or []),
         )
 
     @staticmethod

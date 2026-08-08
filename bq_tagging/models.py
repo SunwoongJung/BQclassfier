@@ -146,6 +146,26 @@ class BQTagDetail(BaseModel):
     evidence_verified: bool = False
 
 
+class BQCandidate(BaseModel):
+    """One shortlisted path and what happened to it.
+
+    Rejected candidates are kept so the review UI can answer why a tag was not
+    applied, which the accepted-only detail rows cannot.
+    """
+
+    bqdomain_key: str
+    bqdomain_nm: str
+    name_path: str = ""
+    rank_no: int = Field(ge=1)
+    select_score: float = Field(ge=0.0, le=1.0)
+    confirm_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    accepted: bool = False
+    reject_reason: str | None = None
+    evidence: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    evidence_verified: bool = False
+
+
 class LLMCallLog(BaseModel):
     node_bqdomain_key: str | None = None
     node_depth: int = Field(ge=1)
@@ -174,3 +194,4 @@ class TagResponse(BaseModel):
     llm_latency_ms: float = Field(default=0.0, exclude=True)
     retry_count: int = Field(default=0, exclude=True)
     llm_call_logs: list[LLMCallLog] = Field(default_factory=list, exclude=True)
+    bq_candidates: list[BQCandidate] = Field(default_factory=list, exclude=True)

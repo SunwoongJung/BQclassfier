@@ -76,7 +76,7 @@ Keyword가 필요하면 `sources.bq.sql_file`을 `sql/select_bq_with_keywords.sq
 한 청크당 한 번 실행됩니다.
 
 ```text
-chunk_id, status,
+batch_id, chunk_id, status,
 bqdomain_keys_csv, bqdomain_keys_json,
 lv1_bqdomain_keys_csv, lv1_bqdomain_keys_json,
 target_keywords_json, bq_tag_details_json,
@@ -89,7 +89,7 @@ llm_latency_ms, retry_count
 선택된 BQ마다 `executemany`로 실행됩니다.
 
 ```text
-chunk_id, bq_key, bq_name, leaf_name, relevance_score,
+batch_id, chunk_id, bq_key, bq_name, leaf_name, relevance_score,
 lv1_key, lv1_name, target_keywords_json
 ```
 
@@ -98,8 +98,21 @@ lv1_key, lv1_name, target_keywords_json
 선택된 BQ별 Keyword마다 `executemany`로 실행됩니다.
 
 ```text
-chunk_id, bq_key, seqno, keyword_name
+batch_id, chunk_id, bq_key, seqno, keyword_name
 ```
+
+### `bq_candidates`
+
+선별된 후보마다 `executemany`로 실행됩니다. 채택되지 않은 후보도 포함됩니다.
+
+```text
+batch_id, chunk_id, bq_key, bq_name, name_path, rank_no,
+select_score, confirm_score, accepted_yn, reject_reason,
+evidence_json, rationale, evidence_verified_yn
+```
+
+`reject_reason`은 `BELOW_THRESHOLD`(확정 점수가 임계값 미달) 또는
+`NOT_RETURNED`(확정 호출이 후보를 언급하지 않음)입니다. 채택된 행은 `NULL`입니다.
 
 ### `llm_calls`
 
@@ -143,7 +156,7 @@ SQL이 사용한 bind만 자동으로 전달하므로 모든 논리 필드를 �
 
 - `sql/select_chunks.sql`: `ING_DOCUMENT_CHUNKS` 청크 조회
 - `sql/select_bq.sql`: BQ/Keyword 조회
-- `sql/delete_*.sql`, `sql/insert_*.sql`, `sql/merge_*.sql`: 결과 저장
+- `sql/delete_*.sql`, `sql/insert_*.sql`: 결과 저장
 - `pipeline.test.json`: SQL 실행 순서, 결과 alias 매핑, 고정 bind
 
 실제 스키마를 받을 때는 PK/FK 타입, CLOB 처리, 상태 코드, DATE/TIMESTAMP, Sequence 또는

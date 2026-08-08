@@ -1,0 +1,24 @@
+SELECT c.BQDOMAIN_KEY          AS BQDOMAIN_KEY,
+       c.BQDOMAIN_NM           AS BQDOMAIN_NM,
+       c.NAME_PATH             AS NAME_PATH,
+       c.RANK_NO               AS RANK_NO,
+       c.SELECT_SCORE          AS SELECT_SCORE,
+       c.CONFIRM_SCORE         AS CONFIRM_SCORE,
+       c.ACCEPTED_YN           AS ACCEPTED_YN,
+       c.REJECT_REASON         AS REJECT_REASON,
+       c.EVIDENCE              AS EVIDENCE,
+       c.RATIONALE             AS RATIONALE,
+       c.EVIDENCE_VERIFIED_YN  AS EVIDENCE_VERIFIED_YN,
+       r.VERDICT               AS VERDICT,
+       k.CHUNK_TEXT            AS CHUNK_TEXT,
+       k.SOURCE_TYPE           AS SOURCE_TYPE
+  FROM MIP_CHUNK_BQ_CANDIDATE c
+  LEFT JOIN MIP_CHUNK_TAG_REVIEW r
+    ON r.BATCH_ID = c.BATCH_ID
+   AND r.CHUNK_ID = c.CHUNK_ID
+   AND r.BQDOMAIN_KEY = c.BQDOMAIN_KEY
+  LEFT JOIN ING_DOCUMENT_CHUNKS k
+    ON k.CHUNK_ID = c.CHUNK_ID
+ WHERE c.BATCH_ID = :batch_id
+   AND c.CHUNK_ID = :chunk_id
+ ORDER BY c.RANK_NO
