@@ -22,8 +22,10 @@ from bq_tagging.config import Settings
 from bq_tagging.experiment import ExperimentRunner, resolve_hierarchy
 from bq_tagging.hierarchy import cache_exists, load_hierarchy
 from bq_tagging.llm_client import OpenAICompatibleLLM
+from bq_tagging.logging_config import setup_logging
 from bq_tagging.models import BACKWARD, FORWARD
 from bq_tagging.run_config import RunConfig, load as load_run_config, save as save_run_config
+from webapp.compare import compare, settings_diff
 from bq_tagging.pipeline_config import PipelineConfig
 from bq_tagging.prompts import (
     PromptError,
@@ -39,6 +41,10 @@ from bq_tagging.prompts import (
 LOGGER = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).parent / "web"
 SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
+
+# uvicorn 은 자기 로거만 설정한다. 이걸 부르지 않으면 계층 조회, 청크 SELECT,
+# LLM 호출 같은 단계별 로그가 콘솔 실행에서만 통째로 사라진다.
+setup_logging(Settings.load())
 
 app = FastAPI(title="BQ 분류 실험 콘솔")
 
@@ -300,6 +306,33 @@ def run_chunk_detail(run_id: str, chunk_id: str) -> dict[str, Any]:
             {**level, "candidates": by_step.get(int(level["STEP_NO"]), [])}
             for level in levels
         ],
+    }
+
+
+@app.get("/api/compare")
+def compare_runs(a: str, b: str) -> dict[str, Any]:
+    if a == b:
+        raise HTTPException(status_code=400, detail="서로 다른 두 실행을 골라야 합니다")
+    runs = {row["RUN_ID"]: row for row in _query("select_runs")}
+    if a not in runs or b not in runs:
+        raise HTTPException(status_code=404, detail="없는 실행입니다")
+    result = compare(_query("select_run_compare", run_a=a, run_b=b))
+    return {
+        "a": a,
+        "b": b,
+        "settings": settings_diff(runs[a], runs[b]),
+        "common": result.common,
+        "agreed": result.agreed,
+        "disagreed": result.disagreed,
+        "only_a": result.only_a,
+        "only_b": result.only_b,
+        "agreement_rate": result.agreement_rate,
+        "same_population": result.same_population,
+        "totals": {
+            "a": {k: runs[a].get(k) for k in ("TAGGED_CNT", "UNTAGGED_CNT", "FAILED_CNT", "TOTAL_LLM_CALL_CNT")},
+            "b": {k: runs[b].get(k) for k in ("TAGGED_CNT", "UNTAGGED_CNT", "FAILED_CNT", "TOTAL_LLM_CALL_CNT")},
+        },
+        "rows": result.rows,
     }
 
 

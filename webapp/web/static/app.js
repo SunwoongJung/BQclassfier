@@ -36,6 +36,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     if (tab.dataset.tab === "prompt") loadPrompt();
     if (tab.dataset.tab === "schema") loadSchema();
     if (tab.dataset.tab === "result") loadRuns();
+    if (tab.dataset.tab === "compare") loadCompareRuns();
   });
 });
 
@@ -325,12 +326,128 @@ async function showChunk(chunkId) {
   $("chunk-detail").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+/* ---------------------------------------------------------------- 비교 */
+
+let cmpData = null;
+
+async function loadCompareRuns() {
+  const rows = await api("/api/runs");
+  if (rows.length < 2) {
+    banner("cmp-banner", "warn", "비교하려면 실행이 두 개 이상 필요합니다.");
+    return;
+  }
+  const options = rows.map((r) =>
+    `<option value="${esc(r.RUN_ID)}">${esc(r.DIRECTION)} · ${esc(String(r.STARTED_TM || "").slice(0, 19))} · ${esc(r.RUN_ID)}</option>`).join("");
+  $("cmp-a").innerHTML = options;
+  $("cmp-b").innerHTML = options;
+  $("cmp-b").selectedIndex = 1;
+}
+
+$("cmp-run").addEventListener("click", async () => {
+  try {
+    cmpData = await api(`/api/compare?a=${encodeURIComponent($("cmp-a").value)}&b=${encodeURIComponent($("cmp-b").value)}`);
+    renderCompare();
+  } catch (e) { banner("cmp-banner", "err", e.message); }
+});
+
+$("cmp-filter").addEventListener("change", () => { if (cmpData) renderCompareRows(); });
+
+function renderCompare() {
+  const d = cmpData;
+  /* 모수가 다르면 일치율 자체가 의미를 잃는다. 숫자보다 먼저 알린다. */
+  if (d.same_population) {
+    banner("cmp-banner", "ok", `공통 청크 ${int(d.common)}건 · 일치율 ${(d.agreement_rate * 100).toFixed(1)}%`);
+  } else {
+    banner("cmp-banner", "warn",
+      `대상 청크가 다릅니다 — A에만 ${int(d.only_a)}건, B에만 ${int(d.only_b)}건. 공통 ${int(d.common)}건에 대해서만 비교됩니다.`);
+  }
+
+  $("cmp-summary").innerHTML = `<div class="card"><table><thead><tr>
+      <th></th><th class="num">공통</th><th class="num">일치</th><th class="num">불일치</th>
+      <th class="num">tagged</th><th class="num">untagged</th><th class="num">failed</th><th class="num">LLM 호출</th>
+    </tr></thead><tbody>
+      <tr><td>A</td><td class="num" rowspan="2">${int(d.common)}</td>
+          <td class="num" rowspan="2">${int(d.agreed)}</td>
+          <td class="num" rowspan="2">${int(d.disagreed)}</td>
+          <td class="num">${int(d.totals.a.TAGGED_CNT)}</td><td class="num">${int(d.totals.a.UNTAGGED_CNT)}</td>
+          <td class="num">${int(d.totals.a.FAILED_CNT)}</td><td class="num">${int(d.totals.a.TOTAL_LLM_CALL_CNT)}</td></tr>
+      <tr><td>B</td>
+          <td class="num">${int(d.totals.b.TAGGED_CNT)}</td><td class="num">${int(d.totals.b.UNTAGGED_CNT)}</td>
+          <td class="num">${int(d.totals.b.FAILED_CNT)}</td><td class="num">${int(d.totals.b.TOTAL_LLM_CALL_CNT)}</td></tr>
+    </tbody></table></div>`;
+
+  $("cmp-settings").innerHTML = `<p class="section-label">설정 차이</p><div class="card"><table><thead><tr>
+      <th>항목</th><th>A</th><th>B</th></tr></thead><tbody>
+    ${d.settings.map((s) => {
+      const fmt = (v) => s.truncate ? esc(String(v || "").slice(0, 120)) + "..." : esc(v);
+      return `<tr${s.same ? '' : ' style="background:#fdf1dc"'}>
+        <td style="color:var(--ink-sub)">${esc(s.label)}${s.same ? "" : " ●"}</td>
+        <td>${fmt(s.a)}</td><td>${fmt(s.b)}</td></tr>`;
+    }).join("")}
+  </tbody></table></div>`;
+
+  renderCompareRows();
+}
+
+function renderCompareRows() {
+  const want = $("cmp-filter").value;
+  const rows = cmpData.rows.filter((r) =>
+    !want || r.verdict === want || (want === "한쪽" && (r.verdict === "A만" || r.verdict === "B만")));
+  $("cmp-detail").innerHTML = "";
+  if (!rows.length) {
+    $("cmp-rows").innerHTML = '<p class="section-label">청크</p><div class="card"><div class="empty">해당 청크가 없습니다.</div></div>';
+    return;
+  }
+  const pill = (v) => v === "일치" ? '<span class="pill survived">일치</span>'
+    : v === "불일치" ? '<span class="pill failed">불일치</span>'
+    : `<span class="pill out">${esc(v)}</span>`;
+  $("cmp-rows").innerHTML = `<p class="section-label">청크 ${int(rows.length)}건</p>
+    <div class="card"><table><thead><tr>
+      <th>청크</th><th>판정</th><th>A 결과</th><th>B 결과</th><th>원문</th>
+      <th class="num">A 호출</th><th class="num">B 호출</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr class="clickable" data-cmp="${esc(r.chunk_id)}">
+      <td class="mono">${esc(r.chunk_id)}</td>
+      <td>${pill(r.verdict)}</td>
+      <td class="mono">${esc(r.a_keys || "-")}</td>
+      <td class="mono">${esc(r.b_keys || "-")}</td>
+      <td style="color:var(--ink-sub);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.text_preview)}</td>
+      <td class="num">${int(r.a_calls)}</td><td class="num">${int(r.b_calls)}</td></tr>`).join("")}
+  </tbody></table></div>`;
+  document.querySelectorAll("[data-cmp]").forEach((tr) =>
+    tr.addEventListener("click", () => showCompareDetail(tr.dataset.cmp)));
+}
+
+async function showCompareDetail(chunkId) {
+  const side = async (runId) => {
+    try { return await api(`/api/runs/${encodeURIComponent(runId)}/chunks/${encodeURIComponent(chunkId)}`); }
+    catch { return null; }
+  };
+  const [a, b] = await Promise.all([side(cmpData.a), side(cmpData.b)]);
+  const column = (label, data) => `<div style="flex:1;min-width:0">
+      <p class="section-label">${label}</p>
+      ${data ? `<div class="steps">${data.steps.map((s) => `<div class="step">
+        <div class="step-head"><span class="step-lvl">L${s.LVL}</span>
+          <span class="step-meta">후보 ${int(s.CANDIDATE_CNT)}</span></div>
+        ${(s.candidates || []).map((c) => `<div class="cand ${c.SURVIVED_YN === "Y" ? "" : "out"}">
+          <span class="nm">${esc(c.BQDOMAIN_NM)}</span>
+          ${c.IS_FINAL_YN === "Y" ? '<span class="pill final">최종</span>' : ""}
+          <span class="sc">${num(c.SCORE)}</span></div>`).join("") || '<div class="cand out">반환 없음</div>'}
+      </div>`).join("")}</div>` : '<div class="empty">이 실행에 없습니다.</div>'}
+    </div>`;
+  $("cmp-detail").innerHTML = `<p class="section-label">레벨별 진행 — ${esc(chunkId)}</p>
+    <div class="card" style="display:flex;gap:18px;flex-wrap:wrap">
+      ${column("A", a)}${column("B", b)}
+    </div>`;
+  $("cmp-detail").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 $("refresh").addEventListener("click", () => {
   const active = document.querySelector(".tab.active").dataset.tab;
   if (active === "hier") loadHierarchy();
   else if (active === "result") loadRuns();
   else if (active === "prompt") loadPrompt();
   else if (active === "schema") loadSchema();
+  else if (active === "compare") loadCompareRuns();
   else pollStatus();
 });
 

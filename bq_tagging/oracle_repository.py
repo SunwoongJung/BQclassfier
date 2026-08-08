@@ -54,10 +54,13 @@ class OracleRepository:
         self._pool = pool
 
     def test_connection(self) -> float:
+        LOGGER.info("Oracle 연결 확인 중")
         started = perf_counter()
         with self._pool.acquire() as connection:
             connection.ping()
-        return (perf_counter() - started) * 1000
+        elapsed = (perf_counter() - started) * 1000
+        LOGGER.info("Oracle 연결 정상 | latency_ms=%.1f", elapsed)
+        return elapsed
 
     # ---------------------------------------------------------------- 입력
 
@@ -151,6 +154,12 @@ class OracleRepository:
             "chunk_cnt": chunk_count,
             "status": "RUNNING",
         }
+        LOGGER.info(
+            "실행 기록 생성 | run=%s | direction=%s | 계층 노드=%s",
+            run_id,
+            run.direction,
+            len(hierarchy.nodes),
+        )
         self._execute(_sql("insert_run"), row)
 
     def finish_run(self, run_id: str, summary: dict[str, Any], status: str = "DONE") -> None:
@@ -165,6 +174,7 @@ class OracleRepository:
             "status": status,
             "err_msg": summary.get("err_msg"),
         }
+        LOGGER.info("실행 기록 확정 | run=%s | status=%s", run_id, status)
         self._execute(_sql("update_run"), row)
 
     def save_chunk_result(self, run_id: str, result: ChunkResult) -> None:

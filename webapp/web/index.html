@@ -51,6 +51,7 @@
       <nav class="tabs">
         <button class="tab active" data-tab="run">▶ 실험 실행</button>
         <button class="tab" data-tab="result">📊 결과</button>
+        <button class="tab" data-tab="compare">⇄ 비교</button>
         <button class="tab" data-tab="hier">🌳 계층</button>
         <button class="tab" data-tab="prompt">✎ 프롬프트</button>
         <button class="tab" data-tab="schema">⚙ 스키마</button>
@@ -122,6 +123,36 @@
         <p class="section-label">청크</p>
         <div class="card"><div id="chunk-list" class="empty">실행을 선택하세요.</div></div>
         <div id="chunk-detail"></div>
+      </section>
+
+      <section class="tab-panel hidden" id="panel-compare">
+        <div id="cmp-banner" class="banner info">실행 두 개를 고르면 청크별로 결과가 갈린 지점을 보여줍니다.</div>
+        <div class="card">
+          <div class="controls">
+            <div class="ctrl">
+              <label for="cmp-a">실행 A</label>
+              <select id="cmp-a" style="min-width:300px"></select>
+            </div>
+            <div class="ctrl">
+              <label for="cmp-b">실행 B</label>
+              <select id="cmp-b" style="min-width:300px"></select>
+            </div>
+            <div class="ctrl">
+              <label for="cmp-filter">보기</label>
+              <select id="cmp-filter">
+                <option value="불일치">불일치만</option>
+                <option value="">전체</option>
+                <option value="일치">일치만</option>
+                <option value="한쪽">한쪽에만 있음</option>
+              </select>
+            </div>
+            <button class="btn" id="cmp-run">비교</button>
+          </div>
+        </div>
+        <div id="cmp-summary"></div>
+        <div id="cmp-settings"></div>
+        <div id="cmp-rows"></div>
+        <div id="cmp-detail"></div>
       </section>
 
       <section class="tab-panel hidden" id="panel-hier">
