@@ -1,25 +1,44 @@
 @echo off
-REM 최초 1회: 가상환경 생성, 의존성 설치, .env 준비
+REM First-time setup: virtualenv, dependencies, .env, unit tests.
 setlocal
 cd /d "%~dp0"
 set PYTHONUTF8=1
 
-if not exist ".venv" (
-  echo [BQ] 가상환경 생성
-  python -m venv .venv
+where python >nul 2>nul
+if errorlevel 1 (
+  echo [BQ] ERROR: python not found on PATH.
+  echo [BQ] Install Python 3.11+ and tick "Add python.exe to PATH".
+  exit /b 1
 )
 
-echo [BQ] 의존성 설치
+if not exist ".venv" (
+  echo [BQ] Creating virtualenv...
+  python -m venv .venv
+  if errorlevel 1 (
+    echo [BQ] ERROR: failed to create .venv
+    exit /b 1
+  )
+)
+
+echo [BQ] Installing dependencies...
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt
-
-if not exist ".env" (
-  copy .env.example .env
-  echo [BQ] .env 를 만들었습니다. 접속정보와 LLM_MODEL 을 채우세요.
+if errorlevel 1 (
+  echo [BQ] ERROR: dependency install failed
+  exit /b 1
 )
 
-echo [BQ] 단위 테스트
+if not exist ".env" (
+  copy .env.example .env >nul
+  echo [BQ] Created .env - fill in ORACLE_*, OPENAI_*, LLM_MODEL
+)
+
+echo [BQ] Running unit tests...
 .venv\Scripts\python.exe -m unittest discover -s tests
+if errorlevel 1 (
+  echo [BQ] ERROR: tests failed
+  exit /b 1
+)
+
 echo.
-echo [BQ] 준비 완료. 다음: sql\ddl\bqx_tables.sql 실행 후 run_console.bat
-endlocal
+echo [BQ] Ready. Next: run sql\ddl\bqx_tables.sql, then run_console.bat

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
 from bq_tagging.config import Settings
@@ -159,6 +161,27 @@ class RunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.chunk_cnt, 2)
         self.assertEqual(summary.save_failed_cnt, 2)
         self.assertEqual(repository.finished[0][2], "DONE")
+
+    async def test_summary_is_json_serialisable_for_the_progress_api(self) -> None:
+        # RunSummary 는 slots 데이터클래스라 __dict__ 가 없다. 콘솔이 진행률을
+        # 내보내려면 asdict 로 변환돼야 하고, 그 결과는 JSON 이 돼야 한다.
+        seen: list[dict] = []
+
+        with tempfile.TemporaryDirectory() as directory:
+            repository = FakeRepository([Chunk("K1", "원문"), Chunk("K2", "원문")])
+            runner = ExperimentRunner(repository, FakeLLM(), settings_for(directory))
+            _, summary = await runner.run(
+                RunSettings(direction=BACKWARD, prompt_text=TEMPLATE, llm_model="m"),
+                progress=lambda s: seen.append(asdict(s)),
+            )
+
+        self.assertEqual(len(seen), 2)
+        json.dumps(seen[-1])
+        json.dumps(asdict(summary))
+        self.assertEqual(seen[-1]["chunk_cnt"], 2)
+        # slots 이라 vars() 는 실패한다. 이게 콘솔이 asdict 를 써야 하는 이유다.
+        with self.assertRaises(TypeError):
+            vars(summary)
 
     async def test_bad_direction_is_rejected_before_any_work(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

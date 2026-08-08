@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -254,11 +255,10 @@ async def start_run() -> dict[str, Any]:
                 regenerate_hierarchy=saved.regenerate_hierarchy,
                 limit=saved.limit,
                 chunk_id=saved.chunk_id,
-                progress=lambda s: _state.update(
-                    {"summary": {k: v for k, v in vars(s).items()}}
-                ),
+                # RunSummary 는 slots 데이터클래스라 __dict__ 가 없다. vars() 는 못 쓴다.
+                progress=lambda s: _state.update({"summary": asdict(s)}),
             )
-            _state.update({"run_id": run_id, "summary": vars(summary)})
+            _state.update({"run_id": run_id, "summary": asdict(summary)})
         except Exception as exc:
             LOGGER.exception("실험 실행 실패")
             _state["error"] = f"{type(exc).__name__}: {exc}"
