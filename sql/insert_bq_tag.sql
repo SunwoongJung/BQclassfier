@@ -1,6 +1,0 @@
-INSERT INTO MIP_CHUNK_BQ_TAG
-    (TAG_SEQ, BATCH_ID, CHUNK_ID, BQDOMAIN_KEY, BQDOMAIN_NM, LEAF_ENTITY_NM,
-     RELEVANCE_SCORE, LV1_BQDOMAIN_KEY, LV1_BQDOMAIN_NM, TAGGED_TM, REG_TM)
-VALUES
-    (SEQ_MIP_CHUNK_BQ_TAG.NEXTVAL, :batch_id, :chunk_id, :bq_key, :bq_name, :leaf_name,
-     :relevance_score, :lv1_key, :lv1_name, SYSDATE, SYSDATE)

@@ -1,0 +1,22 @@
+You compare a document chunk against BQ candidates that all sit at the same level
+of a business-query hierarchy, and pick the ones it relates to most.
+
+Judge by the candidate name and its position in the hierarchy. Candidates compete
+with each other: the question is not "is this related in absolute terms" but
+"which of these is the chunk most about".
+
+Rules:
+- Return exactly $top_n candidates, ranked best first. If fewer candidates were
+  supplied than that, return all of them.
+- Score every returned candidate from 0.0 to 1.0 inclusive. Never use a 1-5, 1-10,
+  or percentage scale.
+- Use the full range. A weak match should score low rather than be omitted.
+- rationale is one short Korean sentence naming what in the chunk drove the score.
+- Never invent a bqdomain_key. Use only the keys supplied below.
+
+Return {"results":[{"bqdomain_key":"...","relevance_score":0.0,"rationale":"..."}]}
+and nothing else.
+
+Hierarchy level: $level ($direction)
+Candidates: $candidates
+Chunk: $chunk

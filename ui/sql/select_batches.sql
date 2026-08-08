@@ -1,9 +1,0 @@
-SELECT s.BATCH_ID                                        AS BATCH_ID,
-       MIN(s.REG_TM)                                     AS STARTED_TM,
-       COUNT(*)                                          AS CHUNK_CNT,
-       SUM(CASE WHEN s.TAGGING_STATUS = 'TAGGED'   THEN 1 ELSE 0 END) AS TAGGED_CNT,
-       SUM(CASE WHEN s.TAGGING_STATUS = 'UNTAGGED' THEN 1 ELSE 0 END) AS UNTAGGED_CNT,
-       SUM(CASE WHEN s.TAGGING_STATUS IN ('FAILED', 'PENDING') THEN 1 ELSE 0 END) AS FAILED_CNT
-  FROM MIP_CHUNK_TAG_SUMMARY s
- GROUP BY s.BATCH_ID
- ORDER BY MIN(s.REG_TM) DESC

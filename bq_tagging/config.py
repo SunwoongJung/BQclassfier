@@ -1,4 +1,9 @@
-"""Runtime settings; physical queries and outputs live in PIPELINE_CONFIG_PATH."""
+"""Runtime settings; physical queries live in PIPELINE_CONFIG_PATH.
+
+Per-experiment knobs (direction, threshold, top-N) are not here — they come from
+the UI and are snapshotted onto each run. This file holds only what stays put
+between experiments: connections, the model, and limits.
+"""
 
 from __future__ import annotations
 
@@ -14,52 +19,38 @@ class Settings(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     pipeline_config_path: str = Field("./pipeline.test.json", alias="PIPELINE_CONFIG_PATH")
-
-    milvus_uri: str = Field("", alias="MILVUS_URI")
-    milvus_token: str = Field("", alias="MILVUS_TOKEN")
-    milvus_user: str = Field("", alias="MILVUS_USER")
-    milvus_password: str = Field("", alias="MILVUS_PASSWORD")
-    milvus_database: str = Field("default", alias="MILVUS_DATABASE")
-    chunk_read_batch_size: int = Field(100, ge=1, alias="CHUNK_READ_BATCH_SIZE")
+    hierarchy_cache_path: str = Field("./data/hierarchy.json", alias="HIERARCHY_CACHE_PATH")
 
     oracle_user: str = Field("", alias="ORACLE_USER")
     oracle_password: str = Field("", alias="ORACLE_PASSWORD")
     oracle_dsn: str = Field("", alias="ORACLE_DSN")
-    run_startup_connection_tests: bool = Field(
-        True, alias="RUN_STARTUP_CONNECTION_TESTS"
-    )
+    run_startup_connection_tests: bool = Field(True, alias="RUN_STARTUP_CONNECTION_TESTS")
 
     openai_base_url: str = Field("", alias="OPENAI_BASE_URL")
     openai_api_key: str = Field("", alias="OPENAI_API_KEY")
-    llm_model_intermediate: str = Field("", alias="LLM_MODEL_INTERMEDIATE")
-    llm_model_leaf: str = Field("", alias="LLM_MODEL_LEAF")
+    llm_model: str = Field("", alias="LLM_MODEL")
     llm_reasoning_effort: str = Field("", alias="LLM_REASONING_EFFORT")
-    llm_intermediate_extra_body: dict[str, Any] = Field(
-        default_factory=dict, alias="LLM_INTERMEDIATE_EXTRA_BODY"
-    )
-    llm_leaf_extra_body: dict[str, Any] = Field(
-        default_factory=dict, alias="LLM_LEAF_EXTRA_BODY"
-    )
+    llm_extra_body: dict[str, Any] = Field(default_factory=dict, alias="LLM_EXTRA_BODY")
     llm_json_mode: bool = Field(True, alias="LLM_JSON_MODE")
     llm_temperature: float = Field(0.0, ge=0.0, le=2.0, alias="LLM_TEMPERATURE")
-    llm_timeout_sec: float = Field(30.0, gt=0, alias="LLM_TIMEOUT_SEC")
+    llm_timeout_sec: float = Field(60.0, gt=0, alias="LLM_TIMEOUT_SEC")
     llm_max_retries: int = Field(2, ge=0, le=10, alias="LLM_MAX_RETRIES")
-    llm_intermediate_max_tokens: int = Field(512, ge=1, alias="LLM_INTERMEDIATE_MAX_TOKENS")
-    llm_leaf_max_tokens: int = Field(1536, ge=1, alias="LLM_LEAF_MAX_TOKENS")
+    llm_max_tokens: int = Field(1024, ge=1, alias="LLM_MAX_TOKENS")
 
-    max_dfs_depth: int = Field(5, ge=1, alias="MAX_DFS_DEPTH")
-    intermediate_threshold: float = Field(0.6, ge=0.0, le=1.0, alias="INTERMEDIATE_THRESHOLD")
-    leaf_threshold: float = Field(0.5, ge=0.0, le=1.0, alias="LEAF_THRESHOLD")
-    max_bq_tags_per_chunk: int = Field(5, ge=1, alias="MAX_BQ_TAGS_PER_CHUNK")
-    max_keywords_per_bq: int = Field(10, ge=0, alias="MAX_KEYWORDS_PER_BQ")
-    max_evidence_per_bq: int = Field(2, ge=0, alias="MAX_EVIDENCE_PER_BQ")
-    max_evidence_chars: int = Field(200, ge=1, alias="MAX_EVIDENCE_CHARS")
-    max_rationale_chars: int = Field(500, ge=1, alias="MAX_RATIONALE_CHARS")
+    max_hierarchy_depth: int = Field(10, ge=1, alias="MAX_HIERARCHY_DEPTH")
     min_chunk_text_length: int = Field(10, ge=0, alias="MIN_CHUNK_TEXT_LENGTH")
     max_chunk_input_tokens: int = Field(800, ge=1, alias="MAX_CHUNK_INPUT_TOKENS")
     max_concurrent_chunks: int = Field(10, ge=1, alias="MAX_CONCURRENT_CHUNKS")
     max_concurrent_llm_calls: int = Field(10, ge=1, alias="MAX_CONCURRENT_LLM_CALLS")
+    chunk_read_batch_size: int = Field(100, ge=1, alias="CHUNK_READ_BATCH_SIZE")
     progress_interval: int = Field(100, ge=1, alias="PROGRESS_INTERVAL")
+
+    default_direction: str = Field("BACKWARD", alias="DEFAULT_DIRECTION")
+    default_score_threshold: float = Field(0.5, ge=0.0, le=1.0, alias="DEFAULT_SCORE_THRESHOLD")
+    default_top_n: int = Field(5, ge=1, alias="DEFAULT_TOP_N")
+    default_max_candidates_per_call: int = Field(
+        0, ge=0, alias="DEFAULT_MAX_CANDIDATES_PER_CALL"
+    )
 
     log_level: str = Field("INFO", alias="LOG_LEVEL")
     log_dir: str = Field("./logs", alias="LOG_DIR")
@@ -86,9 +77,15 @@ class Settings(BaseModel):
             raise ValueError("LOG_FORMAT must be json or text")
         return value
 
-    @field_validator(
-        "llm_intermediate_extra_body", "llm_leaf_extra_body", mode="before"
-    )
+    @field_validator("default_direction")
+    @classmethod
+    def validate_direction(cls, value: str) -> str:
+        value = value.upper()
+        if value not in {"FORWARD", "BACKWARD"}:
+            raise ValueError("DEFAULT_DIRECTION must be FORWARD or BACKWARD")
+        return value
+
+    @field_validator("llm_extra_body", mode="before")
     @classmethod
     def parse_llm_extra_body(cls, value: Any) -> dict[str, Any]:
         if value is None or value == "":
@@ -115,7 +112,7 @@ class Settings(BaseModel):
                 values[alias] = os.environ[alias]
         return cls.model_validate(values)
 
-    def validate_runtime(self, *, require_milvus: bool = True) -> None:
+    def validate_runtime(self) -> None:
         self.validate_llm_runtime()
         required = {
             "ORACLE_USER": self.oracle_user,
@@ -123,8 +120,6 @@ class Settings(BaseModel):
             "ORACLE_DSN": self.oracle_dsn,
             "PIPELINE_CONFIG_PATH": self.pipeline_config_path,
         }
-        if require_milvus:
-            required["MILVUS_URI"] = self.milvus_uri
         missing = [name for name, value in required.items() if not str(value).strip()]
         if missing:
             raise ValueError("missing required settings: " + ", ".join(missing))
@@ -133,8 +128,7 @@ class Settings(BaseModel):
         required = {
             "OPENAI_BASE_URL": self.openai_base_url,
             "OPENAI_API_KEY": self.openai_api_key,
-            "LLM_MODEL_INTERMEDIATE": self.llm_model_intermediate,
-            "LLM_MODEL_LEAF": self.llm_model_leaf,
+            "LLM_MODEL": self.llm_model,
         }
         missing = [name for name, value in required.items() if not str(value).strip()]
         if missing:

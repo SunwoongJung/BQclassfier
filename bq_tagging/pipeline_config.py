@@ -1,4 +1,4 @@
-"""External pipeline definition: source mappings, SQL files, and output operations."""
+"""External pipeline definition: which tables and columns the inputs come from."""
 
 from __future__ import annotations
 
@@ -27,20 +27,6 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class MilvusFields(StrictModel):
-    chunk_id: Identifier
-    text: Identifier
-    document_id: Identifier | None = None
-    metadata: dict[str, Identifier] = Field(default_factory=dict)
-
-
-class MilvusChunkSource(StrictModel):
-    type: Literal["milvus"]
-    collection: Identifier
-    query_filter: str = ""
-    fields: MilvusFields
-
-
 class ChunkResultColumns(StrictModel):
     chunk_id: Identifier
     text: Identifier
@@ -57,64 +43,36 @@ class OracleChunkSource(StrictModel):
     columns: ChunkResultColumns
 
 
-ChunkSource = Annotated[MilvusChunkSource | OracleChunkSource, Field(discriminator="type")]
-
-
 class BQResultColumns(StrictModel):
-    """Result columns for one terminal BQ path.
+    """Result columns for one BQ node.
 
-    The hierarchy view already flattens ancestors onto each row, so lv1 and the
-    name path are read directly instead of being derived from a parent chain.
+    Only the name is used for judgement; the tree is derived from parent_key.
     """
 
     key: Identifier
+    parent_key: Identifier
     name: Identifier
-    lv1_key: Identifier | None = None
-    lv1_name: Identifier | None = None
-    name_path: Identifier | None = None
-    leaf_entity_nm: Identifier | None = None
-    keyword_seqno: Identifier | None = None
-    keyword_name: Identifier | None = None
-    business_query: Identifier | None = None
-    description: Identifier | None = None
 
 
 class OracleBQSource(StrictModel):
     type: Literal["oracle_sql"] = "oracle_sql"
     sql_file: str
+    source_table: str = ""
     binds: dict[str, Scalar] = Field(default_factory=dict)
     columns: BQResultColumns
 
 
 class Sources(StrictModel):
-    chunks: ChunkSource
+    chunks: OracleChunkSource
     bq: OracleBQSource
 
 
-class OutputOperation(StrictModel):
-    name: str
-    sql_file: str
-    row_source: Literal[
-        "response",
-        "bq_details",
-        "target_keywords",
-        "bq_candidates",
-        "llm_calls",
-        "batch_summary",
-    ]
-    binds: dict[str, Scalar] = Field(default_factory=dict)
 
-
-class OracleSQLOutput(StrictModel):
-    type: Literal["oracle_sql"] = "oracle_sql"
-    chunk_operations: list[OutputOperation]
-    batch_operations: list[OutputOperation] = Field(default_factory=list)
 
 
 class PipelineConfig(StrictModel):
     version: Literal[1] = 1
     sources: Sources
-    output: OracleSQLOutput
     _base_dir: Path = PrivateAttr(default=Path("."))
 
     @classmethod
@@ -132,14 +90,8 @@ class PipelineConfig(StrictModel):
         return config
 
     def validate_sql_files(self) -> None:
-        if isinstance(self.sources.chunks, OracleChunkSource):
-            self.read_select_sql(self.sources.chunks.sql_file)
+        self.read_select_sql(self.sources.chunks.sql_file)
         self.read_select_sql(self.sources.bq.sql_file)
-        for operation in [
-            *self.output.chunk_operations,
-            *self.output.batch_operations,
-        ]:
-            self.read_dml_sql(operation.sql_file)
 
     def read_select_sql(self, relative_path: str) -> str:
         sql = self._read_sql(relative_path)

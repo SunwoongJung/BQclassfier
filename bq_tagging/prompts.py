@@ -1,93 +1,108 @@
-"""Prompt builders for candidate selection and final confirmation."""
+"""Prompt template loading, placeholder validation, and rendering.
+
+The instruction text is a file people edit from the UI. The hierarchy and chunk
+are filled in by code, so an edit cannot silently break the contract: saving
+fails loudly when a required placeholder is missing.
+
+Placeholders use $name rather than {name} because the template carries a literal
+JSON example, and brace syntax would collide with it.
+"""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from string import Template
 
-from .models import BQLeaf
+from .hierarchy import HierarchyNode
+from .models import FORWARD
 
+
+PROMPT_DIR = Path(__file__).resolve().parent.parent / "prompts"
+TEMPLATE_PATH = PROMPT_DIR / "level_judgment.txt"
+DEFAULT_PATH = PROMPT_DIR / "level_judgment.default"
 
 SYSTEM_PROMPT = (
     "You classify a document chunk against only the supplied BQ candidates. "
-    "Return valid JSON only. Never invent keys or keywords. "
-    "Every relevance_score must be a decimal number from 0.0 to 1.0 inclusive; "
-    "never use a 1-5, 1-10, or percentage scale."
+    "Return valid JSON only. Never invent keys. "
+    "Every relevance_score must be a decimal number from 0.0 to 1.0 inclusive."
 )
 
-RELEVANCE_SCORE_RULE = (
-    "Use a decimal relevance_score from 0.0 to 1.0 inclusive. "
-    "Never use a 1-5, 1-10, or percentage scale. "
-)
+REQUIRED_PLACEHOLDERS = frozenset({"candidates", "chunk", "top_n"})
+OPTIONAL_PLACEHOLDERS = frozenset({"level", "direction"})
+KNOWN_PLACEHOLDERS = REQUIRED_PLACEHOLDERS | OPTIONAL_PLACEHOLDERS
 
 
-def _candidate(leaf: BQLeaf, *, full: bool) -> dict[str, object]:
-    """Build one candidate entry, omitting empty fields to keep the list small.
-
-    The selection prompt carries every terminal path, so a few wasted tokens per
-    row multiply by the size of the taxonomy.
-    """
-    payload: dict[str, object] = {
-        "bqdomain_key": leaf.key,
-        "path": leaf.path_text,
-    }
-    if leaf.description:
-        payload["description"] = leaf.description
-    if full:
-        if leaf.name != leaf.path_text:
-            payload["name"] = leaf.name
-        if leaf.business_query:
-            payload["business_query"] = leaf.business_query
-    return payload
+class PromptError(ValueError):
+    pass
 
 
-def selection_prompt(text: str, leaves: list[BQLeaf], max_results: int) -> str:
-    """Ask for the best few paths out of the whole taxonomy in one call.
+def placeholders(template: str) -> set[str]:
+    return set(Template(template).get_identifiers())
 
-    Only the selected keys come back, so the output stays flat no matter how many
-    candidates go in.
-    """
-    payload = [_candidate(leaf, full=False) for leaf in leaves]
-    return (
-        f"Select at most {max_results} candidates most relevant to the chunk. "
-        "Return only the selected ones, best first, and omit everything else. "
-        "Return an empty results list when nothing is relevant. "
-        f"{RELEVANCE_SCORE_RULE}Return "
-        '{"results":[{"bqdomain_key":"...","relevance_score":0.0}]}.\n'
-        f"Candidates: {json.dumps(payload, ensure_ascii=False)}\n"
-        f"Chunk: {text}"
+
+def validate_template(template: str) -> None:
+    if not template.strip():
+        raise PromptError("프롬프트가 비어 있습니다")
+    if not Template(template).is_valid():
+        raise PromptError("자리표시자 문법이 잘못되었습니다 ($ 는 $$ 로 씁니다)")
+    found = placeholders(template)
+    missing = sorted(REQUIRED_PLACEHOLDERS - found)
+    if missing:
+        raise PromptError(
+            "필수 자리표시자가 빠졌습니다: " + ", ".join("$" + name for name in missing)
+        )
+    unknown = sorted(found - KNOWN_PLACEHOLDERS)
+    if unknown:
+        raise PromptError(
+            "알 수 없는 자리표시자입니다: " + ", ".join("$" + name for name in unknown)
+        )
+
+
+def default_template() -> str:
+    return DEFAULT_PATH.read_text(encoding="utf-8")
+
+
+def load_template() -> str:
+    """Edited template if present, otherwise the shipped default."""
+    if TEMPLATE_PATH.exists():
+        return TEMPLATE_PATH.read_text(encoding="utf-8")
+    return default_template()
+
+
+def save_template(template: str) -> None:
+    validate_template(template)
+    TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TEMPLATE_PATH.write_text(template, encoding="utf-8")
+
+
+def reset_template() -> str:
+    template = default_template()
+    save_template(template)
+    return template
+
+
+def candidate_payload(nodes: list[HierarchyNode]) -> str:
+    return json.dumps(
+        [{"key": node.key, "nm": node.nm, "path": node.name_path} for node in nodes],
+        ensure_ascii=False,
     )
 
 
-def confirmation_prompt(
-    text: str,
-    leaves: list[BQLeaf],
+def render(
+    template: str,
     *,
-    max_evidence: int = 2,
-    max_evidence_chars: int = 200,
+    nodes: list[HierarchyNode],
+    chunk_text: str,
+    top_n: int,
+    level: int,
+    direction: str,
 ) -> str:
-    """Re-judge the shortlist with full context and demand verbatim evidence."""
-    payload = [_candidate(leaf, full=True) for leaf in leaves]
-    keywords = {
-        leaf.key: [{"seqno": item.seqno, "name": item.name} for item in leaf.keywords]
-        for leaf in leaves
-        if leaf.keywords
-    }
-    return (
-        "Judge each shortlisted BQ against the chunk independently and drop the ones "
-        "the chunk does not support. "
-        f"{RELEVANCE_SCORE_RULE}"
-        "Select keywords only from the allowed list for that same bqdomain_key, and only "
-        "when the chunk directly mentions one or gives strong, specific evidence for it. "
-        "A keyword being generally related to the BQ is not enough. "
-        "Return an empty target_keywords list when no allowed keyword is supported.\n"
-        'Return {"results":[{"bqdomain_key":"...","relevance_score":0.0,'
-        '"evidence":["..."],"rationale":"...",'
-        '"target_keywords":[{"seqno":1,"name":"..."}]}]}.\n'
-        f"evidence must be copied verbatim from the chunk, at most {max_evidence} item(s), "
-        f"each at most {max_evidence_chars} characters. Never paraphrase, translate, or "
-        "summarize evidence; a quote that does not appear in the chunk is a failure. "
-        "rationale must be one short Korean sentence explaining the score.\n"
-        f"Shortlist: {json.dumps(payload, ensure_ascii=False)}\n"
-        f"Allowed keywords by bqdomain_key: {json.dumps(keywords, ensure_ascii=False)}\n"
-        f"Chunk: {text}"
+    validate_template(template)
+    return Template(template).substitute(
+        candidates=candidate_payload(nodes),
+        chunk=chunk_text,
+        top_n=min(top_n, len(nodes)),
+        level=level,
+        direction="top-down" if direction == FORWARD else "bottom-up",
     )

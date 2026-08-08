@@ -1,5 +1,5 @@
-"""Milvus chunk BQ tagging batch package."""
+"""BQ 분류 실험 패키지."""
 
-from .models import TagResponse, TaggingStatus
+from .models import ChunkResult, TaggingStatus
 
-__all__ = ["TagResponse", "TaggingStatus"]
+__all__ = ["ChunkResult", "TaggingStatus"]

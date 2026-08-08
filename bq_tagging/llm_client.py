@@ -13,15 +13,9 @@ from typing import Any, Protocol, TypeVar
 from pydantic import BaseModel
 
 from .config import Settings
-from .models import (
-    BQLeaf,
-    ConfirmationResponse,
-    IntermediateChoice,
-    IntermediateResponse,
-    LLMAttempt,
-    LLMEvaluation,
-)
-from .prompts import SYSTEM_PROMPT, confirmation_prompt, selection_prompt
+from .hierarchy import HierarchyNode
+from .models import LevelChoice, LevelResponse, LLMAttempt, LLMEvaluation
+from .prompts import SYSTEM_PROMPT, render
 
 
 LOGGER = logging.getLogger(__name__)
@@ -48,9 +42,16 @@ class LLMCallError(RuntimeError):
 
 
 class TaggingLLM(Protocol):
-    async def select_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation: ...
-
-    async def confirm_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation: ...
+    async def judge_level(
+        self,
+        text: str,
+        nodes: list[HierarchyNode],
+        *,
+        template: str,
+        top_n: int,
+        level: int,
+        direction: str,
+    ) -> LLMEvaluation: ...
 
 
 def parse_json_model(content: str, model: type[ModelT]) -> ModelT:
@@ -78,88 +79,57 @@ class OpenAICompatibleLLM:
         self._client = client
 
     async def test_connection(self) -> None:
-        """Verify both configured model roles with small, schema-validated requests."""
-        checks = (
-            (
-                "intermediate",
-                self.settings.llm_model_intermediate,
-                'Connection test. Return only this JSON object: {"results":[]}',
-                IntermediateResponse,
-                self.settings.llm_intermediate_max_tokens,
-                self.settings.llm_intermediate_extra_body,
-            ),
-            (
-                "leaf",
-                self.settings.llm_model_leaf,
-                'Connection test. Return only this JSON object: {"results":[]}',
-                ConfirmationResponse,
-                self.settings.llm_leaf_max_tokens,
-                self.settings.llm_leaf_extra_body,
-            ),
-        )
-        for role, model, prompt, response_model, max_tokens, extra_body in checks:
-            LOGGER.info("LLM connection test starting | role=%s | model=%s", role, model)
-            evaluation = await self._request(
-                model=model,
-                user_prompt=prompt,
-                response_model=response_model,
-                max_tokens=max_tokens,
-                extra_body=extra_body,
-            )
-            LOGGER.info(
-                "LLM connection test succeeded | role=%s | model=%s | latency_ms=%.1f",
-                role,
-                model,
-                evaluation.latency_ms,
-            )
-
-    async def select_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation:
+        """Verify the configured model with a small schema-validated request."""
+        model = self.settings.llm_model
+        LOGGER.info("LLM connection test starting | model=%s", model)
         evaluation = await self._request(
-            model=self.settings.llm_model_intermediate,
-            user_prompt=selection_prompt(
-                _truncate(text, self.settings.max_chunk_input_tokens),
-                leaves,
-                self.settings.max_bq_tags_per_chunk,
-            ),
-            response_model=IntermediateResponse,
-            max_tokens=self.settings.llm_intermediate_max_tokens,
-            extra_body=self.settings.llm_intermediate_extra_body,
+            model=model,
+            user_prompt='Connection test. Return only this JSON object: {"results":[]}',
+            max_tokens=self.settings.llm_max_tokens,
+            extra_body=self.settings.llm_extra_body,
         )
-        response = evaluation.value
-        assert isinstance(response, IntermediateResponse)
-        allowed = {leaf.key for leaf in leaves}
-        best: dict[str, IntermediateChoice] = {}
-        for result in response.results:
-            if result.bqdomain_key in allowed:
-                previous = best.get(result.bqdomain_key)
-                if previous is None or result.relevance_score > previous.relevance_score:
-                    best[result.bqdomain_key] = result
-        return LLMEvaluation(
-            value=IntermediateResponse(results=list(best.values())),
-            attempts=evaluation.attempts,
-            latency_ms=evaluation.latency_ms,
-            attempt_logs=evaluation.attempt_logs,
+        LOGGER.info(
+            "LLM connection test succeeded | model=%s | latency_ms=%.1f",
+            model,
+            evaluation.latency_ms,
         )
 
-    async def confirm_leaves(self, text: str, leaves: list[BQLeaf]) -> LLMEvaluation:
+    async def judge_level(
+        self,
+        text: str,
+        nodes: list[HierarchyNode],
+        *,
+        template: str,
+        top_n: int,
+        level: int,
+        direction: str,
+    ) -> LLMEvaluation:
         evaluation = await self._request(
-            model=self.settings.llm_model_leaf,
-            user_prompt=confirmation_prompt(
-                _truncate(text, self.settings.max_chunk_input_tokens),
-                leaves,
-                max_evidence=self.settings.max_evidence_per_bq,
-                max_evidence_chars=self.settings.max_evidence_chars,
+            model=self.settings.llm_model,
+            user_prompt=render(
+                template,
+                nodes=nodes,
+                chunk_text=_truncate(text, self.settings.max_chunk_input_tokens),
+                top_n=top_n,
+                level=level,
+                direction=direction,
             ),
-            response_model=ConfirmationResponse,
-            max_tokens=self.settings.llm_leaf_max_tokens,
-            extra_body=self.settings.llm_leaf_extra_body,
+            max_tokens=self.settings.llm_max_tokens,
+            extra_body=self.settings.llm_extra_body,
         )
-        response = evaluation.value
-        assert isinstance(response, ConfirmationResponse)
-        allowed = {leaf.key for leaf in leaves}
-        results = [item for item in response.results if item.bqdomain_key in allowed]
+        allowed = {node.key for node in nodes}
+        best: dict[str, LevelChoice] = {}
+        for result in evaluation.value.results:
+            if result.bqdomain_key not in allowed:
+                continue
+            previous = best.get(result.bqdomain_key)
+            if previous is None or result.relevance_score > previous.relevance_score:
+                best[result.bqdomain_key] = result
+        ranked = sorted(
+            best.values(), key=lambda item: item.relevance_score, reverse=True
+        )[:top_n]
         return LLMEvaluation(
-            value=ConfirmationResponse(results=results),
+            value=LevelResponse(results=ranked),
             attempts=evaluation.attempts,
             latency_ms=evaluation.latency_ms,
             attempt_logs=evaluation.attempt_logs,
@@ -170,7 +140,6 @@ class OpenAICompatibleLLM:
         *,
         model: str,
         user_prompt: str,
-        response_model: type[ModelT],
         max_tokens: int,
         extra_body: dict[str, Any],
     ) -> LLMEvaluation:
@@ -209,7 +178,7 @@ class OpenAICompatibleLLM:
                 choice = result.choices[0]
                 content = choice.message.content or ""
                 try:
-                    parsed = parse_json_model(content, response_model)
+                    parsed = parse_json_model(content, LevelResponse)
                 except Exception as exc:
                     # Without this the response is lost exactly when it is needed:
                     # the success-path response log below is never reached.

@@ -1,4 +1,4 @@
-"""CLI entry point for the BQ tagging batch."""
+"""CLI entry point: run one BQ classification experiment."""
 
 from __future__ import annotations
 
@@ -6,145 +6,66 @@ import argparse
 import asyncio
 import logging
 import sys
-import uuid
-from collections.abc import Awaitable
-from typing import TypeVar
 
-from bq_tagging.batch_runner import BatchRunner
 from bq_tagging.config import Settings
-from bq_tagging.flat_tagger import FlatTagger
+from bq_tagging.experiment import ExperimentRunner
 from bq_tagging.llm_client import OpenAICompatibleLLM
 from bq_tagging.logging_config import setup_logging
-from bq_tagging.milvus_reader import MilvusReader
+from bq_tagging.models import RunSettings
 from bq_tagging.oracle_repository import OracleRepository
-from bq_tagging.pipeline_config import MilvusChunkSource, PipelineConfig
-
-
-ResultT = TypeVar("ResultT")
+from bq_tagging.prompts import load_template
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Milvus-based DFS BQ tagging batch")
-    parser.add_argument("--limit", type=int, help="maximum chunks to process")
-    parser.add_argument("--chunk-id", help="process exactly one chunk ID")
-    args = parser.parse_args()
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit must be at least 1")
-    return args
+    parser = argparse.ArgumentParser(description="BQ level-BFS classification run")
+    parser.add_argument("--direction", choices=["FORWARD", "BACKWARD"])
+    parser.add_argument("--threshold", type=float, help="생존 기준 점수")
+    parser.add_argument("--top-n", type=int, help="레벨마다 남길 상위 개수")
+    parser.add_argument("--limit", type=int, help="처리할 최대 청크 수")
+    parser.add_argument("--chunk-id", help="청크 하나만 처리")
+    parser.add_argument(
+        "--regenerate-hierarchy",
+        action="store_true",
+        help="캐시를 무시하고 Oracle 에서 계층을 다시 만든다",
+    )
+    return parser.parse_args()
 
 
 async def run(args: argparse.Namespace) -> int:
     settings = Settings.load()
-    pipeline = PipelineConfig.load(settings.pipeline_config_path)
-    settings.validate_runtime(
-        require_milvus=isinstance(pipeline.sources.chunks, MilvusChunkSource)
-    )
+    settings.validate_runtime()
     setup_logging(settings)
     logger = logging.getLogger(__name__)
-    batch_id = uuid.uuid4().hex
-    logger.info(
-        "Pipeline loaded | path=%s | chunk_source=%s",
-        settings.pipeline_config_path,
-        pipeline.sources.chunks.type,
+
+    run_settings = RunSettings(
+        direction=args.direction or settings.default_direction,
+        score_threshold=(
+            args.threshold if args.threshold is not None else settings.default_score_threshold
+        ),
+        top_n=args.top_n or settings.default_top_n,
+        max_candidates_per_call=settings.default_max_candidates_per_call,
+        llm_model=settings.llm_model,
+        prompt_text=load_template(),
     )
-    logger.info("Batch starting", extra={"batch_id": batch_id})
 
-    repository: OracleRepository | None = None
-    reader: MilvusReader | None = None
-    llm: OpenAICompatibleLLM | None = None
+    repository = OracleRepository(settings)
+    llm = OpenAICompatibleLLM(settings)
     try:
-        logger.info("Oracle pool initialization starting")
-        repository = await _await_with_progress(
-            asyncio.to_thread(OracleRepository, settings, pipeline),
-            logger,
-            "Oracle pool initialization",
-        )
-        logger.info("Oracle pool initialization completed")
-        llm = OpenAICompatibleLLM(settings)
-
         if settings.run_startup_connection_tests:
-            logger.info("Oracle connection test starting")
-            try:
-                oracle_latency_ms = await _await_with_progress(
-                    asyncio.to_thread(repository.test_connection),
-                    logger,
-                    "Oracle connection test",
-                )
-            except Exception:
-                logger.exception("Oracle connection test failed")
-                raise
-            logger.info(
-                "Oracle connection test succeeded | latency_ms=%.1f",
-                oracle_latency_ms,
-            )
-
-            logger.info("LLM connection tests starting")
-            try:
-                await _await_with_progress(
-                    llm.test_connection(), logger, "LLM connection tests"
-                )
-            except Exception:
-                logger.exception("LLM connection tests failed")
-                raise
-            logger.info("LLM connection tests completed")
-        else:
-            logger.info("Startup connection tests skipped by configuration")
-
-        if isinstance(pipeline.sources.chunks, MilvusChunkSource):
-            reader = MilvusReader(settings, pipeline)
-            chunks = reader.iter_chunks(limit=args.limit, chunk_id=args.chunk_id)
-            chunk_source = "milvus"
-        else:
-            chunks = repository.iter_chunks(limit=args.limit, chunk_id=args.chunk_id)
-            chunk_source = "oracle_sql"
-        logger.info(
-            "Chunk source ready | source=%s | limit=%s | chunk_id=%s",
-            chunk_source,
-            args.limit,
-            args.chunk_id,
+            await asyncio.to_thread(repository.test_connection)
+            await llm.test_connection()
+        runner = ExperimentRunner(repository, llm, settings)
+        run_id, summary = await runner.run(
+            run_settings,
+            regenerate_hierarchy=args.regenerate_hierarchy,
+            limit=args.limit,
+            chunk_id=args.chunk_id,
         )
-
-        logger.info("BQ leaf load starting")
-        leaves = await _await_with_progress(
-            asyncio.to_thread(repository.load_bq_leaves),
-            logger,
-            "BQ leaf load",
-        )
-        if not leaves:
-            raise ValueError("BQ SELECT returned no rows")
-        logger.info("BQ leaf load completed | leaf_count=%s", len(leaves))
-        tagger = FlatTagger(leaves, llm, settings)
-        runner = BatchRunner(tagger, repository, settings)
-        await runner.run(chunks, batch_id=batch_id)
-        return 0
+        logger.info("run_id=%s | %s", run_id, summary)
+        return 1 if summary.failed_cnt or summary.err_msg else 0
     finally:
-        if llm is not None:
-            await llm.close()
-        if reader is not None:
-            reader.close()
-        if repository is not None:
-            repository.close()
-
-
-async def _await_with_progress(
-    awaitable: Awaitable[ResultT],
-    logger: logging.Logger,
-    operation: str,
-    interval_seconds: float = 10.0,
-) -> ResultT:
-    """Await an operation while periodically reporting that it is still running."""
-    task = asyncio.ensure_future(awaitable)
-    started = asyncio.get_running_loop().time()
-    while True:
-        try:
-            return await asyncio.wait_for(asyncio.shield(task), timeout=interval_seconds)
-        except TimeoutError:
-            elapsed = asyncio.get_running_loop().time() - started
-            logger.info(
-                "%s still in progress | elapsed_sec=%.0f",
-                operation,
-                elapsed,
-            )
+        await llm.close()
+        repository.close()
 
 
 def main() -> int:
@@ -152,9 +73,9 @@ def main() -> int:
         return asyncio.run(run(parse_args()))
     except Exception as exc:
         if logging.getLogger().handlers:
-            logging.getLogger(__name__).exception("Batch startup failed")
+            logging.getLogger(__name__).exception("실행 실패")
         else:
-            print(f"Batch startup failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"실행 실패: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
 

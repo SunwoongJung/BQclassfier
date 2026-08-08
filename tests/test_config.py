@@ -14,57 +14,47 @@ from bq_tagging.config import Settings
 class ConfigTests(unittest.TestCase):
     def test_rejects_invalid_range(self) -> None:
         with self.assertRaises(ValidationError):
-            Settings(intermediate_threshold=1.1)
+            Settings(default_score_threshold=1.1)
+
+    def test_rejects_unknown_direction(self) -> None:
+        with self.assertRaises(ValidationError):
+            Settings(default_direction="SIDEWAYS")
 
     def test_env_file_and_process_environment_are_loaded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"
-            path.write_text("MILVUS_URI=from_file\nMAX_DFS_DEPTH=4\n", encoding="utf-8")
-            with patch.dict(os.environ, {"MILVUS_URI": "from_process"}):
+            path.write_text("LLM_MODEL=from_file\nDEFAULT_TOP_N=7\n", encoding="utf-8")
+            with patch.dict(os.environ, {"LLM_MODEL": "from_process"}):
                 settings = Settings.load(path)
-        self.assertEqual(settings.milvus_uri, "from_process")
-        self.assertEqual(settings.max_dfs_depth, 4)
+        self.assertEqual(settings.llm_model, "from_process")
+        self.assertEqual(settings.default_top_n, 7)
 
     def test_llm_extra_body_is_loaded_from_json_env_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env"
             path.write_text(
-                'LLM_INTERMEDIATE_EXTRA_BODY={"chat_template_kwargs":{"enable_thinking":false}}\n',
+                'LLM_EXTRA_BODY={"chat_template_kwargs":{"enable_thinking":false}}\n',
                 encoding="utf-8",
             )
             settings = Settings.load(path)
         self.assertEqual(
-            settings.llm_intermediate_extra_body,
-            {"chat_template_kwargs": {"enable_thinking": False}},
+            settings.llm_extra_body, {"chat_template_kwargs": {"enable_thinking": False}}
         )
 
     def test_runtime_validation_lists_missing_values(self) -> None:
-        with self.assertRaisesRegex(ValueError, "MILVUS_URI"):
+        with self.assertRaisesRegex(ValueError, "ORACLE_USER"):
             Settings(
                 openai_base_url="http://localhost/v1",
                 openai_api_key="test",
-                llm_model_intermediate="model",
-                llm_model_leaf="model",
+                llm_model="model",
             ).validate_runtime()
 
-    def test_llm_only_validation_does_not_require_databases(self) -> None:
+    def test_llm_only_validation_does_not_require_oracle(self) -> None:
         Settings(
             openai_base_url="http://localhost/v1",
             openai_api_key="test",
-            llm_model_intermediate="model",
-            llm_model_leaf="model",
+            llm_model="model",
         ).validate_llm_runtime()
-
-    def test_oracle_chunk_mode_does_not_require_milvus(self) -> None:
-        Settings(
-            oracle_user="user",
-            oracle_password="password",
-            oracle_dsn="dsn",
-            openai_base_url="http://localhost/v1",
-            openai_api_key="test",
-            llm_model_intermediate="model",
-            llm_model_leaf="model",
-        ).validate_runtime(require_milvus=False)
 
 
 if __name__ == "__main__":

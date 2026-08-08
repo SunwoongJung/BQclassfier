@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BQ 분류 실험 콘솔</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="side-title">BQ 실험</div>
+
+      <div class="side-block">
+        <h4>계층 데이터</h4>
+        <div class="side-stat"><span>노드</span><b id="h-nodes">-</b></div>
+        <div class="side-stat"><span>최대 레벨</span><b id="h-maxlvl">-</b></div>
+        <div class="side-stat"><span>생성</span><b id="h-when">-</b></div>
+      </div>
+
+      <div class="side-block">
+        <h4>최근 실행</h4>
+        <div class="side-stat"><span>상태</span><b id="s-status">대기</b></div>
+        <div class="side-stat"><span>처리</span><b id="s-chunks">0</b></div>
+        <div class="side-stat"><span>tagged</span><b id="s-tagged">0</b></div>
+        <div class="side-stat"><span>실패</span><b id="s-failed">0</b></div>
+        <div class="side-stat"><span>LLM 호출</span><b id="s-calls">0</b></div>
+      </div>
+
+      <div class="side-user">
+        <span class="avatar">BQ</span>
+        <div><div>실험 콘솔</div><div id="conn">● 준비됨</div></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo">🧭</span>
+          <div>
+            <div class="brand-title">BQ Classification Lab</div>
+            <div class="brand-sub">Hierarchy BFS Tagging Experiment Console</div>
+          </div>
+        </div>
+        <div class="top-right">
+          <span class="updated" id="updated">최근 갱신 : --:--:--</span>
+          <button class="btn-ghost" id="refresh">⟳ 새로고침</button>
+        </div>
+      </header>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="run">▶ 실험 실행</button>
+        <button class="tab" data-tab="result">📊 결과</button>
+        <button class="tab" data-tab="hier">🌳 계층</button>
+        <button class="tab" data-tab="prompt">✎ 프롬프트</button>
+        <button class="tab" data-tab="schema">⚙ 스키마</button>
+      </nav>
+
+      <section class="tab-panel" id="panel-run">
+        <div id="run-banner" class="banner info">설정을 확인하고 실험을 시작하세요.</div>
+        <p class="section-label">실행 설정</p>
+        <div class="card">
+          <div class="controls">
+            <div class="ctrl">
+              <label for="direction">방향</label>
+              <select id="direction">
+                <option value="BACKWARD">역방향 (하위 → 상위)</option>
+                <option value="FORWARD">순방향 (상위 → 하위)</option>
+              </select>
+            </div>
+            <div class="ctrl">
+              <label for="threshold">기준 점수</label>
+              <input type="number" id="threshold" min="0" max="1" step="0.05" value="0.5" />
+            </div>
+            <div class="ctrl">
+              <label for="topn">상위 N개</label>
+              <input type="number" id="topn" min="1" max="50" value="5" />
+            </div>
+            <div class="ctrl">
+              <label for="batch">배치 분할 (0=없음)</label>
+              <input type="number" id="batch" min="0" max="500" value="0" />
+            </div>
+            <div class="ctrl">
+              <label for="limit">청크 수 (비우면 전체)</label>
+              <input type="number" id="limit" min="1" placeholder="전체" />
+            </div>
+            <div class="ctrl">
+              <label for="chunkid">특정 청크 ID</label>
+              <input type="text" id="chunkid" placeholder="선택" />
+            </div>
+            <div class="ctrl check">
+              <input type="checkbox" id="regen" />
+              <label for="regen">계층 재생성 (DB 조회)</label>
+            </div>
+            <button class="btn" id="start">실험 시작</button>
+          </div>
+          <p class="hint">계층은 로컬 캐시를 씁니다. 재생성을 켠 실행에서만 DB를 조회합니다. 배치 분할을 켜면 배치 간 점수 기준이 어긋날 수 있습니다.</p>
+        </div>
+        <p class="section-label">진행</p>
+        <div class="card"><div id="progress" class="empty">실행 기록이 없습니다.</div></div>
+      </section>
+
+      <section class="tab-panel hidden" id="panel-result">
+        <div class="controls" style="margin-bottom:12px">
+          <div class="ctrl">
+            <label for="run-select">실행</label>
+            <select id="run-select" style="min-width:320px"></select>
+          </div>
+          <div class="ctrl">
+            <label for="status-filter">상태</label>
+            <select id="status-filter">
+              <option value="">전체</option>
+              <option value="TAGGED">TAGGED</option>
+              <option value="UNTAGGED">UNTAGGED</option>
+              <option value="FAILED">FAILED</option>
+              <option value="PENDING">PENDING</option>
+            </select>
+          </div>
+        </div>
+        <div class="card" id="run-meta"></div>
+        <p class="section-label">청크</p>
+        <div class="card"><div id="chunk-list" class="empty">실행을 선택하세요.</div></div>
+        <div id="chunk-detail"></div>
+      </section>
+
+      <section class="tab-panel hidden" id="panel-hier">
+        <div class="card">
+          <div class="controls">
+            <button class="btn-ghost" id="regen-now">계층 재생성</button>
+            <div id="hier-summary" class="level-badges"></div>
+          </div>
+        </div>
+        <div class="card"><div id="hier-table" class="empty">불러오는 중...</div></div>
+      </section>
+
+      <section class="tab-panel hidden" id="panel-prompt">
+        <div id="prompt-banner" class="banner info">계층과 청크는 코드가 채웁니다. 나머지 지시문을 자유롭게 수정하세요.</div>
+        <div class="card">
+          <p class="section-label">사용 가능한 자리표시자 — $candidates, $chunk, $top_n (필수) · $level, $direction (선택)</p>
+          <textarea id="prompt-text" spellcheck="false"></textarea>
+          <div class="controls" style="margin-top:12px">
+            <button class="btn" id="prompt-save">저장</button>
+            <button class="btn-ghost" id="prompt-check">검증</button>
+            <button class="btn-ghost" id="prompt-reset">기본값 되돌리기</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-panel hidden" id="panel-schema">
+        <div id="schema-banner" class="banner info">입력 테이블과 컬럼 매핑입니다. 수정은 파이프라인 JSON에서 합니다.</div>
+        <div class="card">
+          <div class="controls">
+            <button class="btn-ghost" id="schema-test">Oracle 연결 테스트</button>
+            <span id="schema-path" class="mono"></span>
+          </div>
+        </div>
+        <p class="section-label">청크 SELECT</p>
+        <div class="card"><pre class="sql" id="chunk-sql"></pre></div>
+        <p class="section-label">BQ 계층 SELECT</p>
+        <div class="card"><pre class="sql" id="bq-sql"></pre></div>
+        <p class="section-label">컬럼 매핑</p>
+        <div class="card"><pre class="sql" id="schema-json"></pre></div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,4 +1,7 @@
-"""Oracle input/output adapter driven by external SQL files."""
+"""Oracle adapter: read chunks and the BQ hierarchy, write experiment results.
+
+Physical table and column names stay in sql/ and the pipeline JSON, never here.
+"""
 
 from __future__ import annotations
 
@@ -6,21 +9,23 @@ import json
 import logging
 from collections.abc import Iterator
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_DOWN
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 from .config import Settings
-from .models import BQLeaf, Chunk, TagResponse, TargetKeyword
-from .pipeline_config import (
-    OracleChunkSource,
-    OutputOperation,
-    PipelineConfig,
-    bind_names,
-)
+from .hierarchy import Hierarchy, build_hierarchy
+from .models import Chunk, ChunkResult, RunSettings
+from .pipeline_config import OracleChunkSource, PipelineConfig, bind_names
 
 
 LOGGER = logging.getLogger(__name__)
+
+SQL_DIR = Path(__file__).resolve().parent.parent / "sql"
+
+
+def _sql(name: str) -> str:
+    return (SQL_DIR / f"{name}.sql").read_text(encoding="utf-8").strip()
 
 
 class OracleRepository:
@@ -49,64 +54,37 @@ class OracleRepository:
         self._pool = pool
 
     def test_connection(self) -> float:
-        """Acquire a pooled connection and ping Oracle, returning elapsed milliseconds."""
         started = perf_counter()
         with self._pool.acquire() as connection:
             connection.ping()
         return (perf_counter() - started) * 1000
 
-    def load_bq_leaves(self) -> list[BQLeaf]:
+    # ---------------------------------------------------------------- 입력
+
+    def load_hierarchy(self) -> Hierarchy:
+        """Read PRTL_BQDOMAIN and assemble the tree. Only NM is carried forward."""
         source = self.pipeline.sources.bq
         sql = self.pipeline.read_select_sql(source.sql_file)
-        leaves: dict[str, dict[str, Any]] = {}
+        rows: list[tuple[str, str | None, str]] = []
         LOGGER.info("Oracle BQ query starting | sql_file=%s", source.sql_file)
         with self._pool.acquire() as connection:
-            LOGGER.info("Oracle connection acquired | operation=load_bq_leaves")
             with connection.cursor() as cursor:
                 cursor.execute(sql, **_bind_values(sql, source.binds))
-                LOGGER.info("Oracle BQ query executed; reading rows")
                 for raw_row in cursor:
                     row = _row_dict(cursor, raw_row)
-                    key = str(_mapped(row, source.columns.key, required=True))
-                    current_values = {
-                        "name": str(_mapped(row, source.columns.name, required=True)),
-                        "leaf_entity_nm": _optional_text(row, source.columns.leaf_entity_nm) or "",
-                        "lv1_key": _optional_text(row, source.columns.lv1_key) or "",
-                        "lv1_name": _optional_text(row, source.columns.lv1_name) or "",
-                        "name_path": _optional_text(row, source.columns.name_path) or "",
-                        "business_query": _optional_text(row, source.columns.business_query) or "",
-                        "description": _optional_text(row, source.columns.description) or "",
-                    }
-                    current = leaves.get(key)
-                    if current is None:
-                        current = {**current_values, "keywords": {}}
-                        leaves[key] = current
-                    elif any(current[name] != value for name, value in current_values.items()):
-                        raise ValueError(f"inconsistent repeated BQ Domain Key: {key}")
-
-                    seqno = _mapped(row, source.columns.keyword_seqno)
-                    keyword_name = _mapped(row, source.columns.keyword_name)
-                    if seqno is not None and keyword_name is not None:
-                        identity = (int(seqno), str(keyword_name))
-                        current["keywords"][identity] = TargetKeyword(
-                            seqno=identity[0], name=identity[1]
+                    rows.append(
+                        (
+                            str(_mapped(row, source.columns.key, required=True)),
+                            _optional_text(row, source.columns.parent_key),
+                            str(_mapped(row, source.columns.name, required=True)),
                         )
-        result = [
-            BQLeaf(
-                key=key,
-                name=value["name"],
-                leaf_entity_nm=value["leaf_entity_nm"],
-                lv1_key=value["lv1_key"],
-                lv1_name=value["lv1_name"],
-                name_path=value["name_path"],
-                business_query=value["business_query"],
-                description=value["description"],
-                keywords=tuple(value["keywords"].values()),
-            )
-            for key, value in leaves.items()
-        ]
-        LOGGER.info("Oracle BQ query completed | leaf_count=%s", len(result))
-        return result
+                    )
+        LOGGER.info("Oracle BQ query completed | row_count=%s", len(rows))
+        return build_hierarchy(
+            rows,
+            source_table=source.source_table,
+            max_level=self.settings.max_hierarchy_depth,
+        )
 
     def iter_chunks(
         self, *, limit: int | None = None, chunk_id: str | None = None
@@ -130,191 +108,165 @@ class OracleRepository:
             chunk_id,
         )
         with self._pool.acquire() as connection:
-            LOGGER.info("Oracle connection acquired | operation=iter_chunks")
             with connection.cursor() as cursor:
                 cursor.arraysize = self.settings.chunk_read_batch_size
                 cursor.execute(sql, **_bind_values(sql, values))
-                LOGGER.info("Oracle chunk query executed; reading rows")
                 for raw_row in cursor:
                     row = _row_dict(cursor, raw_row)
-                    current_chunk_id = str(
-                        _mapped(row, source.columns.chunk_id, required=True)
-                    )
-                    if chunk_id is not None and current_chunk_id != chunk_id:
+                    current = str(_mapped(row, source.columns.chunk_id, required=True))
+                    if chunk_id is not None and current != chunk_id:
                         continue
                     if limit is not None and emitted >= limit:
                         break
                     yield Chunk(
-                        chunk_id=current_chunk_id,
+                        chunk_id=current,
                         text=_optional_text(row, source.columns.text, required=True) or "",
                         doc_id=_optional_text(row, source.columns.document_id),
                         metadata={
-                            logical_name: _mapped(row, result_column)
-                            for logical_name, result_column in source.columns.metadata.items()
-                            if _mapped(row, result_column) is not None
+                            name: _mapped(row, column)
+                            for name, column in source.columns.metadata.items()
+                            if _mapped(row, column) is not None
                         },
                     )
                     emitted += 1
         LOGGER.info("Oracle chunk query completed | chunk_count=%s", emitted)
 
-    def save_tag_response(self, response: TagResponse, batch_id: str = "") -> None:
-        rows_by_source = _tag_rows(response, batch_id=batch_id)
-        operations = self.pipeline.output.chunk_operations
-        LOGGER.info("Oracle tag save starting | chunk_id=%s", response.chunk_id)
-        with self._pool.acquire() as connection:
-            try:
-                with connection.cursor() as cursor:
-                    for operation in operations:
-                        self._execute_operation(cursor, operation, rows_by_source)
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-        LOGGER.info("Oracle tag save completed | chunk_id=%s", response.chunk_id)
+    # ---------------------------------------------------------------- 출력
 
-    def save_batch_log(
-        self, batch_id: str, started_at: datetime, finished_at: datetime, summary: dict[str, Any]
+    def start_run(
+        self, run_id: str, run: RunSettings, hierarchy: Hierarchy, chunk_count: int
     ) -> None:
         row = {
-            "batch_id": batch_id,
-            "started_at": started_at,
-            "finished_at": finished_at,
-            "summary_json": json.dumps(summary, ensure_ascii=False),
-            **summary,
+            "run_id": run_id,
+            "started_tm": datetime.now(),
+            "direction": run.direction,
+            "score_threshold": run.score_threshold,
+            "top_n": run.top_n,
+            "max_candidates_per_call": run.max_candidates_per_call,
+            "llm_model": run.llm_model,
+            "prompt_text": run.prompt_text,
+            "hierarchy_generated_tm": _parse_iso(hierarchy.generated_at),
+            "hierarchy_node_cnt": len(hierarchy.nodes),
+            "hierarchy_max_lvl": hierarchy.max_level,
+            "chunk_cnt": chunk_count,
+            "status": "RUNNING",
         }
-        rows_by_source = {"batch_summary": [row]}
-        operations = self.pipeline.output.batch_operations
-        if not operations:
-            return
-        LOGGER.info("Oracle batch summary save starting | batch_id=%s", batch_id)
+        self._execute(_sql("insert_run"), row)
+
+    def finish_run(self, run_id: str, summary: dict[str, Any], status: str = "DONE") -> None:
+        row = {
+            "run_id": run_id,
+            "finished_tm": datetime.now(),
+            "chunk_cnt": summary.get("chunk_cnt", 0),
+            "tagged_cnt": summary.get("tagged_cnt", 0),
+            "untagged_cnt": summary.get("untagged_cnt", 0),
+            "failed_cnt": summary.get("failed_cnt", 0),
+            "total_llm_call_cnt": summary.get("total_llm_call_cnt", 0),
+            "status": status,
+            "err_msg": summary.get("err_msg"),
+        }
+        self._execute(_sql("update_run"), row)
+
+    def save_chunk_result(self, run_id: str, result: ChunkResult) -> None:
+        """One chunk's whole trace in a single transaction."""
+        chunk_row = {
+            "run_id": run_id,
+            "chunk_id": result.chunk_id,
+            "status": str(result.status),
+            "final_keys": ",".join(result.final_keys)[:2000],
+            "final_json": json.dumps(
+                [node.model_dump(mode="json") for node in result.final],
+                ensure_ascii=False,
+            ),
+            "llm_call_cnt": result.llm_call_count,
+            "prompt_tokens": result.prompt_tokens,
+            "completion_tokens": result.completion_tokens,
+            "elapsed_ms": int(result.elapsed_ms),
+            "err_msg": (result.error or "")[:2000] or None,
+        }
+        level_rows = [
+            {
+                "run_id": run_id,
+                "chunk_id": result.chunk_id,
+                "step_no": step.step_no,
+                "lvl": step.level,
+                "batch_no": step.batch_no,
+                "candidate_cnt": step.candidate_count,
+                "returned_cnt": len(step.returned),
+                "survived_cnt": len(step.survived_keys),
+                "llm_model": step.llm_model,
+                "prompt_tokens": step.prompt_tokens,
+                "completion_tokens": step.completion_tokens,
+                "latency_ms": int(step.latency_ms),
+                "result_status": step.result_status,
+                "err_msg": step.error_message,
+            }
+            for step in result.steps
+        ]
+        candidate_rows = [
+            {
+                "run_id": run_id,
+                "chunk_id": result.chunk_id,
+                "step_no": step.step_no,
+                "lvl": node.level,
+                "bqdomain_key": node.bqdomain_key,
+                "bqdomain_nm": node.bqdomain_nm,
+                "name_path": node.name_path[:2000],
+                "score": node.relevance_score,
+                "rank_no": node.rank_no,
+                "survived_yn": "Y" if node.survived else "N",
+                "is_final_yn": "Y" if node.is_final else "N",
+                "rationale": node.rationale[:1000] or None,
+            }
+            for step in result.steps
+            for node in step.returned
+        ]
         with self._pool.acquire() as connection:
             try:
                 with connection.cursor() as cursor:
-                    for operation in operations:
-                        self._execute_operation(cursor, operation, rows_by_source)
+                    sql = _sql("insert_run_chunk")
+                    cursor.execute(sql, **_bind_values(sql, chunk_row))
+                    if level_rows:
+                        sql = _sql("insert_run_level")
+                        cursor.executemany(
+                            sql, [_bind_values(sql, row) for row in level_rows]
+                        )
+                    if candidate_rows:
+                        sql = _sql("insert_run_candidate")
+                        cursor.executemany(
+                            sql, [_bind_values(sql, row) for row in candidate_rows]
+                        )
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-        LOGGER.info("Oracle batch summary save completed | batch_id=%s", batch_id)
 
-    def _execute_operation(
-        self,
-        cursor: Any,
-        operation: OutputOperation,
-        rows_by_source: dict[str, list[dict[str, Any]]],
-    ) -> None:
-        sql = self.pipeline.read_dml_sql(operation.sql_file)
-        source_rows = rows_by_source.get(operation.row_source, [])
-        if not source_rows:
-            return
-        rows = [_merge_and_bind(sql, row, operation.binds) for row in source_rows]
-        if operation.row_source in {
-            "bq_details",
-            "target_keywords",
-            "bq_candidates",
-            "llm_calls",
-        }:
-            cursor.executemany(sql, rows)
-        else:
-            cursor.execute(sql, **rows[0])
+    def _execute(self, sql: str, row: dict[str, Any]) -> None:
+        with self._pool.acquire() as connection:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(sql, **_bind_values(sql, row))
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def close(self) -> None:
         self._pool.close()
 
 
-def _tag_rows(
-    response: TagResponse, *, batch_id: str = ""
-) -> dict[str, list[dict[str, Any]]]:
-    detail_payload = [item.model_dump(mode="json") for item in response.bq_tag_details]
-    response_row = {
-        "batch_id": batch_id,
-        "chunk_id": response.chunk_id,
-        "status": str(response.tagging_status),
-        "bqdomain_keys_csv": ",".join(response.bqdomain_keys),
-        "bqdomain_keys_json": json.dumps(response.bqdomain_keys, ensure_ascii=False),
-        "lv1_bqdomain_keys_csv": ",".join(response.lv1_bqdomain_keys),
-        "lv1_bqdomain_keys_json": json.dumps(response.lv1_bqdomain_keys, ensure_ascii=False),
-        "target_keywords_json": json.dumps(response.target_keywords, ensure_ascii=False),
-        "bq_tag_details_json": json.dumps(detail_payload, ensure_ascii=False),
-        "bq_count": len(response.bqdomain_keys),
-        "keyword_count": len(response.target_keywords),
-        "llm_call_count": response.llm_call_count,
-        "tagged_at": response.tagged_at,
-        "error": response.error,
-        "llm_latency_ms": response.llm_latency_ms,
-        "retry_count": response.retry_count,
-    }
-    detail_rows = [
-        {
-            "batch_id": batch_id,
-            "chunk_id": response.chunk_id,
-            "bq_key": detail.bqdomain_key,
-            "bq_name": detail.bqdomain_nm,
-            "leaf_name": detail.leaf_entity_nm,
-            "relevance_score": detail.relevance_score,
-            "lv1_key": detail.lv1_bqdomain_key,
-            "lv1_name": detail.lv1_bqdomain_nm,
-            "target_keywords_json": json.dumps(
-                [item.model_dump() for item in detail.target_keywords], ensure_ascii=False
-            ),
-        }
-        for detail in response.bq_tag_details
-    ]
-    keyword_rows = [
-        {
-            "batch_id": batch_id,
-            "chunk_id": response.chunk_id,
-            "bq_key": detail.bqdomain_key,
-            "seqno": keyword.seqno,
-            "keyword_name": keyword.name,
-        }
-        for detail in response.bq_tag_details
-        for keyword in detail.target_keywords
-    ]
-    candidate_rows = [
-        {
-            "batch_id": batch_id,
-            "chunk_id": response.chunk_id,
-            "bq_key": candidate.bqdomain_key,
-            "bq_name": candidate.bqdomain_nm,
-            "name_path": candidate.name_path,
-            "rank_no": candidate.rank_no,
-            "select_score": candidate.select_score,
-            "confirm_score": candidate.confirm_score,
-            "accepted_yn": "Y" if candidate.accepted else "N",
-            "reject_reason": candidate.reject_reason,
-            "evidence_json": json.dumps(candidate.evidence, ensure_ascii=False),
-            "rationale": candidate.rationale,
-            "evidence_verified_yn": "Y" if candidate.evidence_verified else "N",
-        }
-        for candidate in response.bq_candidates
-    ]
-    llm_call_rows = [
-        {
-            "batch_id": batch_id,
-            "chunk_id": response.chunk_id,
-            **item.model_dump(),
-            "latency_ms": _round_midpoint_toward_zero(item.latency_ms),
-        }
-        for item in response.llm_call_logs
-    ]
-    return {
-        "response": [response_row],
-        "bq_details": detail_rows,
-        "target_keywords": keyword_rows,
-        "bq_candidates": candidate_rows,
-        "llm_calls": llm_call_rows,
-    }
+def _parse_iso(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=None)
+    except ValueError:
+        return None
 
 
 def _row_dict(cursor: Any, row: Any) -> dict[str, Any]:
     columns = [str(item[0]).upper() for item in cursor.description]
     return dict(zip(columns, row, strict=True))
-
-
-def _round_midpoint_toward_zero(value: float) -> int:
-    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_DOWN))
 
 
 def _mapped(row: dict[str, Any], result_column: str | None, required: bool = False) -> Any:
@@ -340,36 +292,9 @@ def _optional_text(
     return str(value)
 
 
-def _text_list(value: Any) -> tuple[str, ...]:
-    reader = getattr(value, "read", None)
-    if callable(reader):
-        value = reader()
-    if value is None or value == "":
-        return ()
-    if isinstance(value, (list, tuple)):
-        return tuple(str(item) for item in value)
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return (value,)
-        if isinstance(parsed, list):
-            return tuple(str(item) for item in parsed)
-    return (str(value),)
-
-
 def _bind_values(sql: str, values: dict[str, Any]) -> dict[str, Any]:
     required = bind_names(sql)
     missing = sorted(required - values.keys())
     if missing:
         raise ValueError("missing SQL bind values: " + ", ".join(missing))
     return {name: values[name] for name in required}
-
-
-def _merge_and_bind(
-    sql: str, row: dict[str, Any], static_binds: dict[str, Any]
-) -> dict[str, Any]:
-    duplicates = row.keys() & static_binds.keys()
-    if duplicates:
-        raise ValueError("output static binds conflict with row fields: " + ", ".join(duplicates))
-    return _bind_values(sql, {**row, **static_binds})
