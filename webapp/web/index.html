@@ -93,8 +93,9 @@
               <label for="regen">계층 재생성 (DB 조회)</label>
             </div>
             <button class="btn" id="start">실험 시작</button>
+            <button class="btn-ghost" id="save-settings">설정만 저장</button>
           </div>
-          <p class="hint">계층은 로컬 캐시를 씁니다. 재생성을 켠 실행에서만 DB를 조회합니다. 배치 분할을 켜면 배치 간 점수 기준이 어긋날 수 있습니다.</p>
+          <p class="hint">설정은 <code>data/run_settings.json</code>에 저장되고 CLI 실행도 같은 값을 씁니다. 계층은 로컬 캐시를 씁니다. 재생성을 켠 실행에서만 DB를 조회합니다. 배치 분할을 켜면 배치 간 점수 기준이 어긋날 수 있습니다.</p>
         </div>
         <p class="section-label">진행</p>
         <div class="card"><div id="progress" class="empty">실행 기록이 없습니다.</div></div>

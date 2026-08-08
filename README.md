@@ -9,9 +9,10 @@
 ## 구성
 
 ```text
-main.py                     CLI 실행
+main.py                     CLI 실행 (저장된 설정을 읽는다)
 pipeline.test.json          입력 SELECT 와 결과 컬럼 매핑
 prompts/                    판정 지시문 (UI 에서 편집)
+data/run_settings.json      실행 설정 (UI 에서 편집, Git 제외)
 data/hierarchy.json         계층 캐시 (Git 제외)
 sql/                        입력 SELECT, 결과 DML, UI 조회, DDL
 bq_tagging/
@@ -19,6 +20,7 @@ bq_tagging/
   bfs_tagger.py             레벨 BFS 분류 (순방향/역방향)
   prompts.py                템플릿 로딩, 자리표시자 검증, 렌더링
   experiment.py             실행 수명주기, 동시 처리, 집계
+  run_config.py             실행 설정 저장·로딩
   llm_client.py             OpenAI 호환 클라이언트
   oracle_repository.py      청크·계층 조회, BQX_* 저장
   config.py, logging_config.py, pipeline_config.py, models.py
@@ -55,14 +57,25 @@ copy .env.example .env
 불균일해도 얕은 가지가 누락되지 않습니다. 최종 결과는 **조상 체인이 판정된 모든
 레벨에서 살아남은** 노드입니다. 상위 오판으로 서브트리가 날아가지 않습니다.
 
-## 실행
+## 실행 설정
+
+방향, 기준 점수, 상위 N, 배치 분할, 청크 범위, 계층 재생성 여부는 모두 **UI 에서
+설정**하고 `data/run_settings.json` 에 저장됩니다. 실행 시점의 명령행 옵션이 아닙니다.
+
+CLI 는 같은 파일을 읽으므로 UI 로 시작하든 명령행으로 시작하든 동작이 같습니다.
+파일이 없으면 `.env` 의 `DEFAULT_*` 값을 씁니다.
 
 ```bash
-python main.py --direction BACKWARD --threshold 0.5 --top-n 5 --limit 100
+python main.py
 ```
 
-계층은 로컬 캐시를 씁니다. `--regenerate-hierarchy` 를 준 실행에서만 Oracle 을
-조회해 다시 만듭니다.
+무엇으로 돌지 먼저 확인하려면:
+
+```bash
+python main.py --show
+```
+
+계층은 로컬 캐시를 씁니다. 설정에서 재생성을 켠 실행에서만 Oracle 을 조회합니다.
 
 ## 실험 콘솔
 
@@ -72,7 +85,7 @@ python -m uvicorn webapp.server:app --port 8000
 
 | 탭 | 기능 |
 |---|---|
-| 실험 실행 | 방향·기준 점수·상위 N·배치 분할, 계층 재생성, 청크 범위, 진행률 |
+| 실험 실행 | 설정 편집·저장, 실행, 진행률. 시작하면 현재 폼이 먼저 저장됩니다 |
 | 결과 | 실행 선택 → 청크 목록 → 레벨별 진행과 판단 근거 |
 | 계층 | 생성된 트리 조회, 레벨별 노드 수, 재생성 |
 | 프롬프트 | 지시문 편집, 자리표시자 검증, 기본값 되돌리기 |

@@ -21,7 +21,8 @@ from bq_tagging.config import Settings
 from bq_tagging.experiment import ExperimentRunner, resolve_hierarchy
 from bq_tagging.hierarchy import cache_exists, load_hierarchy
 from bq_tagging.llm_client import OpenAICompatibleLLM
-from bq_tagging.models import BACKWARD, FORWARD, RunSettings
+from bq_tagging.models import BACKWARD, FORWARD
+from bq_tagging.run_config import RunConfig, load as load_run_config, save as save_run_config
 from bq_tagging.pipeline_config import PipelineConfig
 from bq_tagging.prompts import (
     PromptError,
@@ -195,7 +196,9 @@ def test_schema() -> dict[str, Any]:
 # ------------------------------------------------------------------ 실행
 
 
-class RunBody(BaseModel):
+class SettingsBody(BaseModel):
+    """저장되는 실행 설정. 실행은 이 값만 읽는다."""
+
     direction: str = Field(pattern=f"^({FORWARD}|{BACKWARD})$")
     score_threshold: float = Field(ge=0.0, le=1.0)
     top_n: int = Field(ge=1, le=50)
@@ -205,29 +208,41 @@ class RunBody(BaseModel):
     chunk_id: str | None = None
 
 
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    config = load_run_config(settings())
+    return {k: getattr(config, k) for k in RunConfig.__slots__}
+
+
+@app.post("/api/settings")
+def put_settings(body: SettingsBody) -> dict[str, Any]:
+    config = RunConfig(**body.model_dump())
+    try:
+        save_run_config(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok"}
+
+
 @app.get("/api/run/status")
 def run_status() -> dict[str, Any]:
     return dict(_state)
 
 
 @app.post("/api/run")
-async def start_run(body: RunBody) -> dict[str, Any]:
+async def start_run() -> dict[str, Any]:
+    """저장된 설정으로 실행한다. 요청 본문은 받지 않는다."""
     if _state["running"]:
         raise HTTPException(status_code=409, detail="이미 실행 중입니다")
     config = settings()
-    run = RunSettings(
-        direction=body.direction,
-        score_threshold=body.score_threshold,
-        top_n=body.top_n,
-        max_candidates_per_call=body.max_candidates_per_call,
-        llm_model=config.llm_model,
-        prompt_text=load_template(),
-    )
     try:
-        run.validate()
-        validate_template(run.prompt_text)
+        saved = load_run_config(config)
+        saved.validate()
+        prompt_text = load_template()
+        validate_template(prompt_text)
     except (ValueError, PromptError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    run = saved.to_run_settings(config, prompt_text)
 
     _state.update({"running": True, "run_id": None, "summary": None, "error": None})
 
@@ -236,9 +251,9 @@ async def start_run(body: RunBody) -> dict[str, Any]:
             runner = ExperimentRunner(repository(), llm(), config)
             run_id, summary = await runner.run(
                 run,
-                regenerate_hierarchy=body.regenerate_hierarchy,
-                limit=body.limit,
-                chunk_id=body.chunk_id,
+                regenerate_hierarchy=saved.regenerate_hierarchy,
+                limit=saved.limit,
+                chunk_id=saved.chunk_id,
                 progress=lambda s: _state.update(
                     {"summary": {k: v for k, v in vars(s).items()}}
                 ),

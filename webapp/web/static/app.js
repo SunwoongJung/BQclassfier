@@ -130,8 +130,11 @@ $("schema-test").addEventListener("click", async () => {
 
 /* ---------------------------------------------------------------- 실행 */
 
-$("start").addEventListener("click", async () => {
-  const body = {
+/* 폼은 저장된 설정의 편집기다. 실행은 저장된 값만 읽으므로
+   시작 전에 항상 현재 폼을 저장해 화면과 실제 실행이 어긋나지 않게 한다. */
+
+function formValues() {
+  return {
     direction: $("direction").value,
     score_threshold: Number($("threshold").value),
     top_n: Number($("topn").value),
@@ -140,12 +143,41 @@ $("start").addEventListener("click", async () => {
     limit: $("limit").value ? Number($("limit").value) : null,
     chunk_id: $("chunkid").value.trim() || null,
   };
+}
+
+function fillForm(s) {
+  $("direction").value = s.direction;
+  $("threshold").value = s.score_threshold;
+  $("topn").value = s.top_n;
+  $("batch").value = s.max_candidates_per_call;
+  $("regen").checked = Boolean(s.regenerate_hierarchy);
+  $("limit").value = s.limit ?? "";
+  $("chunkid").value = s.chunk_id ?? "";
+}
+
+async function loadSettings() {
+  fillForm(await api("/api/settings"));
+}
+
+async function saveSettings() {
+  await api("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(formValues()),
+  });
+}
+
+$("save-settings").addEventListener("click", async () => {
   try {
-    await api("/api/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    await saveSettings();
+    banner("run-banner", "ok", "설정을 저장했습니다. CLI 실행도 이 값을 사용합니다.");
+  } catch (e) { banner("run-banner", "err", e.message); }
+});
+
+$("start").addEventListener("click", async () => {
+  try {
+    await saveSettings();
+    await api("/api/run", { method: "POST" });
     banner("run-banner", "info", "실행 중입니다...");
     $("start").disabled = true;
     if (!poll) poll = setInterval(pollStatus, 1200);
@@ -302,5 +334,6 @@ $("refresh").addEventListener("click", () => {
   else pollStatus();
 });
 
+loadSettings().catch(() => {});
 loadHierarchy().catch(() => { $("conn").textContent = "● 계층 캐시 없음"; });
 pollStatus().catch(() => {});
