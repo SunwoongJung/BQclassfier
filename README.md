@@ -9,6 +9,9 @@
 ## 구성
 
 ```text
+setup.bat                   최초 1회 준비
+run_console.bat             실험 콘솔 실행
+run_batch.bat               배치 실행
 main.py                     CLI 실행 (저장된 설정을 읽는다)
 pipeline.test.json          입력 SELECT 와 결과 컬럼 매핑
 prompts/                    판정 지시문 (UI 에서 편집)

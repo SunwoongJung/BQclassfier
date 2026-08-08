@@ -2,25 +2,43 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Oracle 배치 - 소량 10건",
+      "name": "실험 콘솔 (웹 UI)",
       "type": "debugpy",
       "request": "launch",
-      "program": "${workspaceFolder}/main.py",
-      "args": [
-        "--limit",
-        "10"
-      ],
+      "module": "uvicorn",
+      "args": ["webapp.server:app", "--port", "8000", "--reload"],
       "cwd": "${workspaceFolder}",
       "envFile": "${workspaceFolder}/.env",
-      "env": {
-        "PYTHONUTF8": "1",
-        "LOG_FORMAT": "text"
-      },
+      "env": { "PYTHONUTF8": "1", "LOG_FORMAT": "text" },
       "console": "integratedTerminal",
       "justMyCode": true
     },
     {
-      "name": "Oracle 배치 - 전체",
+      "name": "배치 실행 (저장된 설정)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.py",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "env": { "PYTHONUTF8": "1", "LOG_FORMAT": "text" },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "설정 확인만 (--show)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/main.py",
+      "args": ["--show"],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "env": { "PYTHONUTF8": "1", "LOG_FORMAT": "text" },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "배치 실행 (LLM 응답까지 로깅)",
       "type": "debugpy",
       "request": "launch",
       "program": "${workspaceFolder}/main.py",
@@ -29,49 +47,22 @@
       "envFile": "${workspaceFolder}/.env",
       "env": {
         "PYTHONUTF8": "1",
-        "LOG_FORMAT": "text"
+        "LOG_FORMAT": "text",
+        "LOG_LEVEL": "DEBUG",
+        "LOG_INCLUDE_CHUNK_TEXT": "true",
+        "LOG_INCLUDE_LLM_RESPONSE": "true"
       },
       "console": "integratedTerminal",
       "justMyCode": true
     },
     {
-      "name": "Ollama - 전체 청크 로그",
+      "name": "단위 테스트",
       "type": "debugpy",
       "request": "launch",
-      "module": "bq_tagging.llm_smoke_test",
-      "args": [
-        "--all",
-        "--output",
-        "outputs/ollama_results.jsonl"
-      ],
+      "module": "unittest",
+      "args": ["discover", "-s", "tests", "-v"],
       "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env",
-      "env": {
-        "PYTHONUTF8": "1",
-        "LOG_FORMAT": "text",
-        "LOG_INCLUDE_CHUNK_TEXT": "true",
-        "LOG_CHUNK_PREVIEW_CHARS": "100"
-      },
-      "console": "integratedTerminal",
-      "justMyCode": true
-    },
-    {
-      "name": "Ollama - CHUNK_001 로그",
-      "type": "debugpy",
-      "request": "launch",
-      "module": "bq_tagging.llm_smoke_test",
-      "args": [
-        "--chunk-id",
-        "CHUNK_001"
-      ],
-      "cwd": "${workspaceFolder}",
-      "envFile": "${workspaceFolder}/.env",
-      "env": {
-        "PYTHONUTF8": "1",
-        "LOG_FORMAT": "text",
-        "LOG_INCLUDE_CHUNK_TEXT": "true",
-        "LOG_CHUNK_PREVIEW_CHARS": "100"
-      },
+      "env": { "PYTHONUTF8": "1" },
       "console": "integratedTerminal",
       "justMyCode": true
     }
