@@ -91,7 +91,7 @@
             </div>
             <div class="ctrl check">
               <input type="checkbox" id="regen" />
-              <label for="regen">계층 재생성 (DB 조회)</label>
+              <label for="regen">계층 재생성 (DB 조회)<br /><small>BQ Domain 데이터가 바뀌었으면 체크하세요</small></label>
             </div>
             <button class="btn" id="start">실험 시작</button>
             <button class="btn-ghost" id="save-settings">설정만 저장</button>
@@ -159,6 +159,7 @@
         <div class="card">
           <div class="controls">
             <button class="btn-ghost" id="regen-now">계층 재생성</button>
+            <span class="hint" style="margin:0">PRTL_BQDOMAIN 이 바뀌었을 때만 누르세요. 평소에는 로컬 캐시를 씁니다.</span>
             <div id="hier-summary" class="level-badges"></div>
           </div>
         </div>
